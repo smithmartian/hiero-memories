@@ -11,6 +11,7 @@ a safe subset per run.
 """
 import base64
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -18,8 +19,10 @@ import random
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter, deque
@@ -38,6 +41,8 @@ FONT_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 MUSIC_EXT = (".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}")
 LOGBUF = deque(maxlen=600)
+AUTH_FAILURES = {}
+AUTH_FAILURES_LOCK = threading.Lock()
 
 PRESETS = {
     "landscape": {},
@@ -657,10 +662,23 @@ def load_json(path, default):
 
 def save_json(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(obj, f)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(path))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def as_list(v):
@@ -1100,25 +1118,61 @@ def safe_music_name(name):
     return name if ok else None
 
 
+def music_path(cfg, name):
+    name = safe_music_name(name)
+    if not name:
+        return None
+    root = os.path.realpath(cfg.music_dir)
+    path = os.path.join(root, name)
+    try:
+        if os.path.commonpath((root, path)) != root:
+            return None
+    except ValueError:
+        return None
+    return path
+
+
+def safe_music_file(cfg, name):
+    path = music_path(cfg, name)
+    if not path:
+        return None
+    try:
+        if os.path.realpath(path) != path:
+            return None
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+    except OSError:
+        return None
+    return path
+
+
 def list_music(cfg):
     try:
         names = sorted(os.listdir(cfg.music_dir), key=str.lower)
     except OSError:
         return []
-    return [{"name": n, "size": os.path.getsize(os.path.join(cfg.music_dir, n))}
-            for n in names if n.lower().endswith(MUSIC_EXT) and os.path.isfile(os.path.join(cfg.music_dir, n))]
+    files = []
+    for n in names:
+        p = safe_music_file(cfg, n)
+        if p:
+            try:
+                files.append({"name": n, "size": os.path.getsize(p)})
+            except OSError:
+                pass
+    return files
 
 
 def pick_music(cfg):
     if cfg.music_file and cfg.music_file.lower() == "none":
         return None
     if cfg.music_file:
-        for cand in (cfg.music_file, os.path.join(cfg.music_dir or "", os.path.basename(cfg.music_file))):
-            if os.path.isfile(cand):
-                return cand
+        cand = safe_music_file(cfg, cfg.music_file)
+        if cand:
+            return cand
         log("Chosen music file %r not found, using a random one" % cfg.music_file)
     if cfg.music_dir and os.path.isdir(cfg.music_dir):
-        files = [os.path.join(cfg.music_dir, f) for f in os.listdir(cfg.music_dir) if f.lower().endswith(MUSIC_EXT)]
+        files = [p for p in (safe_music_file(cfg, f) for f in os.listdir(cfg.music_dir)) if p]
         if files:
             return random.choice(files)
     return None
@@ -1328,9 +1382,9 @@ def notify(cfg, event, title, text, info=None, video=None):
         try:
             fn()
             sent.append(name)
-        except Exception as e:
-            errors.append("%s: %s" % (name, e))
-            log("Notification failed (%s): %s" % (name, e))
+        except Exception:
+            errors.append("%s: notification failed" % name)
+            log("Notification failed (%s)" % name)
 
     def send_ntfy():
         h = {"Title": title.encode("utf-8"), "Tags": "movie_camera" if event != "failure" else "warning"}
@@ -1939,6 +1993,8 @@ def clean_value(key, raw):
         raise ValueError("use success, failure, or success,failure")
     if key == "MUSIC_FILE" and v.lower() != "none" and not safe_music_name(v):
         raise ValueError("must be an audio file name from the music library, or none")
+    if key == "MUSIC_FILE" and v.lower() != "none":
+        return safe_music_name(v)
     return v
 
 
@@ -2567,14 +2623,26 @@ class Web(BaseHTTPRequestHandler):
         if not pw:
             return True
         h = self.headers.get("Authorization", "")
+        peer = self.client_address[0] if self.client_address else "unknown"
         if h.startswith("Basic "):
             try:
                 given = base64.b64decode(h[6:]).decode("utf-8", "replace").split(":", 1)[-1]
                 if hmac.compare_digest(given.encode(), pw.encode()):
+                    with AUTH_FAILURES_LOCK:
+                        AUTH_FAILURES.pop(peer, None)
                     return True
             except ValueError:
                 pass
-            time.sleep(1.0)  # a password was tried and was wrong
+        now = time.monotonic()
+        with AUTH_FAILURES_LOCK:
+            failures = [t for t in AUTH_FAILURES.get(peer, []) if now - t < 300]
+            failures.append(now)
+            AUTH_FAILURES[peer] = failures
+            locked = len(failures) >= 5
+        time.sleep(1.0)
+        if locked:
+            self.send(429, {"error": "too many authentication attempts"})
+            return False
         self.send(401, "Password required", "text/plain", {"WWW-Authenticate": 'Basic realm="Hiero Memories"'})
         return False
 
@@ -2669,8 +2737,8 @@ class Web(BaseHTTPRequestHandler):
             return self.send(200, {"files": list_music(cfg), "max_mb": cfg.max_upload_mb, "writable": writable})
         if path.startswith("/music/"):
             name = safe_music_name(path[len("/music/"):])
-            p = os.path.join(cfg.music_dir, name) if name else ""
-            if name and os.path.isfile(p):
+            p = safe_music_file(cfg, name) if name else None
+            if p:
                 return self.serve_file(p, AUDIO_TYPES.get(os.path.splitext(name)[1].lower(), "application/octet-stream"))
             return self.send(404, {"error": "not found"})
         if path.startswith("/api/preview/"):
@@ -2729,10 +2797,17 @@ class Web(BaseHTTPRequestHandler):
         if size <= 0 or size > cfg.max_upload_mb * 1048576:
             self.close_connection = True
             return self.send(413, {"error": "File is larger than the %d MB limit (MAX_UPLOAD_MB)" % cfg.max_upload_mb})
-        dest = os.path.join(cfg.music_dir, name)
+        dest = music_path(cfg, name)
+        if not dest:
+            self.close_connection = True
+            return self.send(400, {"error": "Invalid music file name"})
         try:
             os.makedirs(cfg.music_dir, exist_ok=True)
-            with open(dest + ".part", "wb") as f:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(dest + ".part", flags, 0o600)
+            with os.fdopen(fd, "wb") as f:
                 left = size
                 while left > 0:
                     chunk = self.rfile.read(min(1 << 20, left))
@@ -2755,11 +2830,27 @@ class Web(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if not origin:
             return True
-        host = (self.headers.get("Host") or "").split(":")[0].lower()
-        allowed = {host}
+        parsed = urlparse(origin)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        origin_host = parsed.hostname.lower()
+        origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
         if self.cfg.public_url:
-            allowed.add((urlparse(self.cfg.public_url).hostname or "").lower())
-        return (urlparse(origin).hostname or "").lower() in allowed
+            allowed = urlparse(self.cfg.public_url)
+            allowed_port = allowed.port or (443 if allowed.scheme == "https" else 80)
+            return parsed.scheme == allowed.scheme and origin_host == (allowed.hostname or "").lower() and origin_port == allowed_port
+        host_header = self.headers.get("Host") or ""
+        host = urlparse("//" + host_header)
+        if not host.hostname or host.hostname.lower() != origin_host:
+            return False
+        host_port = host.port or (443 if parsed.scheme == "https" else 80)
+        if origin_port != host_port:
+            return False
+        try:
+            address = ipaddress.ip_address(origin_host)
+        except ValueError:
+            return False
+        return address.is_private or address.is_loopback or address.is_link_local
 
     def do_POST(self):
         if not self.fresh_cfg() or not self.authed():
@@ -2773,7 +2864,7 @@ class Web(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             size = 0
-        if size > 1000000:
+        if size < 0 or size > 1000000:
             self.close_connection = True
             return self.send(413, {"error": "request too large"})
         try:
