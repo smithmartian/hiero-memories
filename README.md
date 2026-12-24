@@ -68,12 +68,3 @@ You can also use the app without the page: `docker run --env-file .env -e RUN_MO
 | Upload to Immich fails | The film is still saved. Check the API key allows upload. |
 | Container stops on its own | It is in one-shot mode. Set `RUN_MODE=web`, or leave `RESTART_POLICY=no` if that is intended. |
 
-## Known limits
-
-- Tested against a simulated Immich server, not against every Immich version. The first preview on your server is the real test.
-- The blur cutoff and the experimental closed-eye check (`SKIP_CLOSED_EYES`) are heuristics and may need tuning. The eye check can also drop profile shots and sunglasses.
-- Photos come from Immich's previews unless the film is 1600 px or wider (or `PHOTO_QUALITY=fullsize`), so 720p films are sharp and 1080p films need full-size photos.
-- Original video sound is not kept, and clips are joined with fades or cuts rather than crossfades.
-- Names in Chinese, Japanese or Korean are drawn with a plain fallback font (Unifont), so they show but look basic. Arabic and Hebrew names are not joined or set right to left.
-- Very large libraries: each search reads at most `MAX_CANDIDATES` matching items (30,000 by default) and the log warns if there are more. A test with 25,000 photos of one person took about 10 seconds and under 100 MB of memory for a normal film.
-- HDR phone videos are not tone-mapped, so colors can look flat if Immich has not already converted them.
