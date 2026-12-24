@@ -1,0 +1,9 @@
+.git
+.github
+*.md
+.env
+.env.*
+output
+music
+data
+__pycache__
