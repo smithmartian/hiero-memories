@@ -1,0 +1,152 @@
+# Hiero Memories - deploy from the published image (no build step).
+# Replace OWNER with the GitHub user or organization that publishes the image (lowercase).
+#
+# Required: IMMICH_URL, IMMICH_API_KEY. Strongly advised: WEB_PASSWORD.
+# Web page: http://<host>:8099 by default. Change the port with WEB_PORT in .env or Dockhand (the same number is
+# published on the host). Keep it on your LAN or behind an HTTPS reverse proxy and set WEB_PASSWORD.
+# Every option below can also be changed on the web page (Settings card). Values saved there win over these
+# variables until reset; connection and secret options need WEB_PASSWORD set.
+# One-shot use: set RUN_MODE=once and RESTART_POLICY=no, then start the container again to re-run.
+# Pin a version in production, for example ghcr.io/OWNER/hiero-memories:1.0.0
+
+name: hiero-memories
+
+services:
+  hiero-memories:
+    image: ghcr.io/OWNER/hiero-memories:latest
+    container_name: hiero-memories
+    restart: "${RESTART_POLICY:-unless-stopped}"   # use RESTART_POLICY=no together with RUN_MODE=once
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:%s/health' % os.environ.get('WEB_PORT', '8099'), timeout=5).status == 200 else 1)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    ports:
+      - "${WEB_PORT:-8099}:${WEB_PORT:-8099}"
+    environment:
+      TZ: "${TZ:-America/New_York}"
+      RUN_MODE: "${RUN_MODE:-web}"                   # web = web page (+ optional schedule) | once = run and exit
+      WEB_PASSWORD: "${WEB_PASSWORD:-}"
+      RESET_SAVED_SETTINGS: "${RESET_SAVED_SETTINGS:-false}"  # true for one start = forget settings saved on the web page
+      WEB_PORT: "${WEB_PORT:-8099}"                  # port for the web page; the same number is published on the host
+      PUBLIC_URL: "${PUBLIC_URL:-}"                  # e.g. http://192.168.0.20:8099 (adds a link to ntfy messages)
+
+      # ---- Immich (required) ----
+      IMMICH_URL: "${IMMICH_URL}"                    # e.g. http://192.168.0.20:2283
+      IMMICH_API_KEY: "${IMMICH_API_KEY}"
+
+      # ---- who ----
+      PERSON_NAME: "${PERSON_NAME:-}"                # exact names, up to 12 separated by commas: "Emma, Liam, Ava"
+      PERSON_ID: "${PERSON_ID:-}"                    # alternative to PERSON_NAME (comma-separated, up to 12)
+      GROUP_MIN_PERCENT: "${GROUP_MIN_PERCENT:-0}"   # several people: only clips with at least this percent of them (100 = everyone); 0 = use PEOPLE_MODE
+      PEOPLE_MODE: "${PEOPLE_MODE:-together}"        # used when GROUP_MIN_PERCENT is 0: together = everyone | any = at least one
+      LIST_PEOPLE: "${LIST_PEOPLE:-false}"
+
+      # ---- when ----
+      MEMORY_MODE: "${MEMORY_MODE:-range}"           # range | on_this_day (this week in every past year)
+      YEAR: "${YEAR:-}"
+      DATE_FROM: "${DATE_FROM:-}"                    # YYYY-MM-DD
+      DATE_TO: "${DATE_TO:-}"
+      LAST_DAYS: "${LAST_DAYS:-0}"
+      ON_THIS_DAY_WINDOW: "${ON_THIS_DAY_WINDOW:-3}" # +/- days around today
+      YEARS_BACK: "${YEARS_BACK:-25}"                # on-this-day: how many past years to search
+      MAX_CANDIDATES: "${MAX_CANDIDATES:-30000}"     # safety cap on photos/videos fetched per search
+      FAVORITES_ONLY: "${FAVORITES_ONLY:-false}"
+      INCLUDE_ARCHIVED: "${INCLUDE_ARCHIVED:-false}"  # true = also use photos you archived in Immich
+
+      # ---- format (empty = from PRESET) ----
+      PRESET: "${PRESET:-landscape}"                 # landscape 2 min | short 1 min | reel 30 s vertical | film 3 min 1080p
+      TARGET_SECONDS: "${TARGET_SECONDS:-}"
+      SAMPLE_SIZE: "${SAMPLE_SIZE:-0}"               # >0 = exactly this many clips
+      PHOTO_SECONDS: "${PHOTO_SECONDS:-}"
+      VIDEO_CLIP_SECONDS: "${VIDEO_CLIP_SECONDS:-}"
+      MIN_VIDEO_SECONDS: "${MIN_VIDEO_SECONDS:-2}"   # ignore videos shorter than this
+      MAX_VIDEO_MB: "${MAX_VIDEO_MB:-300}"           # skip videos larger than this
+      VIDEO_SHARE: "${VIDEO_SHARE:-}"                # share of clips that are videos; 0 = photos only
+      WIDTH: "${WIDTH:-}"
+      HEIGHT: "${HEIGHT:-}"
+      TRANSITION: "${TRANSITION:-}"                  # fade | cut
+      TITLE_SECONDS: "${TITLE_SECONDS:-}"            # 0 = no title card
+      NAME_LABELS: "${NAME_LABELS:-title}"           # names on screen: title | clips | both | off
+      TITLE: "${TITLE:-}"
+      CHAPTERS: "${CHAPTERS:-}"                      # auto | none | year | season | month | event
+      MAX_CHAPTERS: "${MAX_CHAPTERS:-8}"
+      CHAPTER_GAP_DAYS: "${CHAPTER_GAP_DAYS:-3}"     # event chapters: a gap longer than this starts a new chapter
+      CHAPTER_CAPTION_SECONDS: "${CHAPTER_CAPTION_SECONDS:-2.5}"  # how long each caption stays on screen
+      HEMISPHERE: "${HEMISPHERE:-north}"             # for season names
+      ORDER: "${ORDER:-chronological}"               # chronological | shuffle
+      FPS: "${FPS:-25}"
+      PHOTO_QUALITY: "${PHOTO_QUALITY:-auto}"       # auto | preview | fullsize (sharper photos in 1080p films)
+      CRF: "${CRF:-23}"                              # video quality, lower = better and bigger (18-28)
+      X264_PRESET: "${X264_PRESET:-veryfast}"        # ultrafast ... slow; slower = smaller file, more CPU
+      ZOOM: "${ZOOM:-0.10}"                          # Ken Burns zoom when no face is known
+      MUSIC_FILE: "${MUSIC_FILE:-}"                  # a file name in the music library, none = no music, empty = random
+      MUSIC_PLACEMENT: "${MUSIC_PLACEMENT:-start}"   # start | after_title | random (a random point in the song)
+      MUSIC_START_SECONDS: "${MUSIC_START_SECONDS:-0}"  # skip this much of the song's intro
+      MUSIC_DELAY_SECONDS: "${MUSIC_DELAY_SECONDS:-0}"  # music enters this many seconds into the film
+      MUSIC_VOLUME: "${MUSIC_VOLUME:-100}"           # percent, 0-200
+      MUSIC_FADE_IN_SECONDS: "${MUSIC_FADE_IN_SECONDS:-1.5}"
+      MUSIC_FADE_OUT_SECONDS: "${MUSIC_FADE_OUT_SECONDS:-3}"
+      MUSIC_LOOP: "${MUSIC_LOOP:-true}"              # repeat a short song; false = music ends with the song
+      MAX_UPLOAD_MB: "${MAX_UPLOAD_MB:-100}"         # largest music file the web page accepts
+
+      # ---- random sample + duplicates ----
+      PREVIEW_EXTRA_PERCENT: "${PREVIEW_EXTRA_PERCENT:-50}"  # preview selection: extra candidates to review, in percent (100 = double)
+      SAMPLE_MODE: "${SAMPLE_MODE:-spread}"          # spread | random | even
+      SEED: "${SEED:-}"
+      AVOID_REUSE: "${AVOID_REUSE:-true}"
+      RESET_WHEN_EXHAUSTED: "${RESET_WHEN_EXHAUSTED:-true}"
+      MIN_GAP_MINUTES: "${MIN_GAP_MINUTES:-20}"
+      PHASH_DISTANCE: "${PHASH_DISTANCE:-8}"
+
+      # ---- quality ----
+      FACE_AWARE: "${FACE_AWARE:-true}"              # zoom toward the person's face
+      FACE_ZOOM: "${FACE_ZOOM:-0.22}"
+      MIN_FACE_FRACTION: "${MIN_FACE_FRACTION:-0.06}" # skip photos where the face is smaller than this share of the height; 0 = off
+      MIN_SHARPNESS: "${MIN_SHARPNESS:-20}"          # blur cutoff; 0 = off. Tune with DRY_RUN (shows sharp= per clip)
+      MIN_MEGAPIXELS: "${MIN_MEGAPIXELS:-0.8}"
+      FAVORITE_BOOST: "${FAVORITE_BOOST:-3}"         # favorites are this many times likelier to be picked; 1 = no preference
+      SKIP_CLOSED_EYES: "${SKIP_CLOSED_EYES:-false}" # EXPERIMENTAL, may also drop profile shots and sunglasses
+      VERBOSE: "${VERBOSE:-false}"                   # log every rejected candidate and why
+
+      # ---- rejection list ("never use this") ----
+      REJECT_ALBUM_NAME: "${REJECT_ALBUM_NAME:-}"    # Immich album; anything you add to it is never used
+      REJECT_ALBUM_ID: "${REJECT_ALBUM_ID:-}"
+      REJECT_IDS: "${REJECT_IDS:-}"                  # comma-separated asset IDs
+
+      # ---- notifications ----
+      NOTIFY_ON: "${NOTIFY_ON:-success,failure}"
+      NTFY_URL: "${NTFY_URL:-}"                      # e.g. https://ntfy.sh/my-topic
+      NTFY_TOKEN: "${NTFY_TOKEN:-}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+      TELEGRAM_SEND_VIDEO: "${TELEGRAM_SEND_VIDEO:-false}" # attach the film if it is under 49 MB
+      WEBHOOK_URL: "${WEBHOOK_URL:-}"                # Home Assistant webhook, e.g. http://ha:8123/api/webhook/memory-ready
+      TELEGRAM_API: "${TELEGRAM_API:-https://api.telegram.org}"
+
+      # ---- delivery / misc ----
+      KEEP_LAST_FILMS: "${KEEP_LAST_FILMS:-0}"       # keep only the newest N films; 0 = keep all
+      UPLOAD_TO_IMMICH: "${UPLOAD_TO_IMMICH:-false}"
+      UPLOAD_ALBUM_ID: "${UPLOAD_ALBUM_ID:-}"
+      RUN_AT: "${RUN_AT:-}"                          # HH:MM daily schedule
+      INTERVAL_HOURS: "${INTERVAL_HOURS:-0}"
+      DRY_RUN: "${DRY_RUN:-false}"
+      FFMPEG_THREADS: "${FFMPEG_THREADS:-2}"
+      OUTPUT_UID: "${OUTPUT_UID:-}"
+      OUTPUT_GID: "${OUTPUT_GID:-}"
+      OUTPUT_DIR: "${OUTPUT_DIR:-/output}"           # inside the container; change only together with the volume mounts
+      DATA_DIR: "${DATA_DIR:-/data}"
+      MUSIC_DIR: "${MUSIC_DIR:-/music}"
+    volumes:
+      - ./output:/output
+      - ./music:/music
+      - hiero-memories-data:/data
+    deploy:
+      resources:
+        limits:
+          memory: 3G
+          cpus: "3"
+
+volumes:
+  hiero-memories-data:
