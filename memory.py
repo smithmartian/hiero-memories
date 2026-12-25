@@ -794,6 +794,28 @@ def as_list(v):
     return v if isinstance(v, list) else []
 
 
+def validate_clip_captions(raw, clip_ids):
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise UserError("Clip captions must be an object.")
+    allowed = set(clip_ids)
+    captions = {}
+    for clip_id, text in raw.items():
+        if not isinstance(clip_id, str) or clip_id not in allowed:
+            raise UserError("A clip caption refers to a clip outside your selection.")
+        if not isinstance(text, str):
+            raise UserError("Clip captions must be text.")
+        text = text.strip()
+        if len(text) > 100:
+            raise UserError("Clip captions must be 100 characters or fewer.")
+        if any(ord(char) < 32 for char in text):
+            raise UserError("Clip captions cannot contain control characters.")
+        if text:
+            captions[clip_id] = text
+    return captions
+
+
 def add_rejected(cfg, ids):
     data = load_json(rej_path(cfg), {"ids": {}})
     now = datetime.now(timezone.utc).isoformat()
@@ -1366,8 +1388,9 @@ def clip_names(cfg, c, pids, names):
     return ", ".join(got) if len(got) <= 3 else "%s +%d" % (", ".join(got[:3]), len(got) - 3)
 
 
-def render_all(cfg, api, chosen, names, rng, work, captions, pids):
+def render_all(cfg, api, chosen, names, rng, work, captions, pids, clip_captions=None):
     segs, total, rendered, carry = [], 0.0, [], None
+    clip_captions = clip_captions or {}
     want_full = cfg.photo_quality == "fullsize" or (cfg.photo_quality == "auto" and cfg.width >= 1600)
     full_noted = False
     title_names = cfg.name_labels in ("title", "both")
@@ -1395,7 +1418,8 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids):
     for i, c in enumerate(chosen):
         check_cancelled()
         seg = os.path.join(work, "seg_%03d.mp4" % i)
-        cap, lab = None, captions.get(i) or carry
+        chapter_lab = captions.get(i) or carry
+        cap, lab = None, clip_captions.get(c.id) or chapter_lab
         ov = []
         if lab:
             cap = os.path.join(work, "cap_%03d.png" % i)
@@ -1440,7 +1464,7 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids):
                 src = os.path.join(work, "src_%03d.mp4" % i)
                 if not api.download_video(c.id, src, cfg.max_video_mb):
                     log("  [%d/%d] video %s unavailable, skipped" % (i + 1, len(chosen), c.id[:8]))
-                    carry = lab
+                    carry = chapter_lab
                     continue
                 real = probe_duration(src) or c.duration
                 if real < 0.5:
@@ -1456,7 +1480,7 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids):
             raise
         except Exception as e:
             log("  [%d/%d] %s %s failed: %s" % (i + 1, len(chosen), c.kind.lower(), c.id[:8], e))
-            carry = lab
+            carry = chapter_lab
             continue
         if (i + 1) % 10 == 0 or i + 1 == len(chosen):
             log("  rendered %d/%d clips" % (i + 1, len(chosen)))
@@ -1810,12 +1834,14 @@ def run_once(cfg, api, picked=None):
     os.makedirs(work)
     try:
         if picked:
-            session, ids = picked
+            session, ids = picked[:2]
+            clip_captions = picked[2] if len(picked) > 2 else {}
             check_cancelled()
             chosen = clips_from_session(cfg, api, session, ids, work)
             secs = sum(clip_seconds(cfg, c) for c in chosen)
             log("Using your selection: %d of the %d previewed clips." % (len(chosen), len(session["items"])))
         else:
+            clip_captions = {}
             chosen, secs, budget = select_all(cfg, api, pids, rng, work, used, rejected)
             if used and cfg.reset_when_exhausted and secs < 0.75 * budget:
                 log("Not enough unused media (%.0fs of %.0fs). Resetting history and retrying." % (secs, budget))
@@ -1825,6 +1851,8 @@ def run_once(cfg, api, picked=None):
                 chosen, secs, budget = select_all(cfg, api, pids, rng, work, set(), rejected)
         if not chosen:
             raise UserError("Nothing to render: no matching photos/videos after filtering.")
+        if cfg.chapters == "none":
+            clip_captions = {}
         n_v = sum(1 for c in chosen if c.kind == "VIDEO")
         captions = plan_chapters(cfg, chosen)
         log("Selected %d clips (%d photos, %d videos), about %.0fs of footage%s"
@@ -1837,10 +1865,12 @@ def run_once(cfg, api, picked=None):
                     c.t.strftime("%Y-%m-%d %H:%M"), c.kind, c.id, match,
                     "-" if c.sharp is None else "%.0f" % c.sharp,
                     "-" if c.face_frac is None else "%.2f" % c.face_frac,
-                    "  fav" if c.fav else "", "  [chapter: %s]" % captions[i] if i in captions else ""))
+                    "  fav" if c.fav else "",
+                    "  [chapter: %s]" % (clip_captions.get(c.id) or captions[i])
+                    if clip_captions.get(c.id) or i in captions else ""))
             log("DRY_RUN: nothing rendered, history not updated.")
             return {"ok": True, "dry_run": True, "clips": len(chosen)}
-        out, total, chosen = render_all(cfg, api, chosen, names, rng, work, captions, pids)
+        out, total, chosen = render_all(cfg, api, chosen, names, rng, work, captions, pids, clip_captions)
         log("Done: %s (%.0fs, %.1f MB)" % (out, total, os.path.getsize(out) / 1048576))
 
         manifest = {"people": names, "person_ids": pids, "city": cfg.cities, "state": cfg.states,
@@ -1849,6 +1879,7 @@ def run_once(cfg, api, picked=None):
                     "chapters": list(captions.values()),
                     "assets": [{"id": c.id, "type": c.kind, "taken": c.t.isoformat(), "place": c.place,
                                 "favorite": c.fav, "members": c.hits, "label": getattr(c, "label", None),
+                                "chapter_caption": clip_captions.get(c.id),
                                 "sharpness": None if c.sharp is None else round(c.sharp, 1)}
                                for c in chosen]}
         save_json(out[:-4] + ".json", manifest)
@@ -2336,6 +2367,8 @@ video{width:100%;border-radius:8px;background:#000;margin-top:8px}.mut{color:var
 .tile .tag{position:absolute;top:6px;left:6px;padding:1px 7px;border-radius:9px;font-size:11px;background:#000b;color:#fff;margin-right:4px}
 .tile .tag.sp{background:var(--acc)}.tile .meta{font-size:11px;padding:3px 6px 0;color:var(--mut)}
 .tile .acts{display:flex;gap:10px;padding:2px 6px 6px;font-size:11px}.tile .acts a,.tile .acts span{color:var(--mut);cursor:pointer}
+.tile .clip-caption{display:block;font-size:11px;padding:4px 6px 0;color:var(--mut)}
+.tile .clip-caption input{position:static;width:100%;height:auto;display:block;margin-top:3px;padding:5px;font-size:12px}
 details.grp{border-top:1px solid var(--bd);padding:6px 0}details.grp>summary{cursor:pointer;font-weight:600;padding:6px 0}
 .set{display:grid;grid-template-columns:minmax(160px,1fr) 1.4fr;gap:6px 14px;padding:8px 0;border-top:1px solid var(--bd)}
 @media (max-width:640px){.set{grid-template-columns:1fr}}
@@ -2376,7 +2409,8 @@ details.grp{border-top:1px solid var(--bd);padding:6px 0}details.grp>summary{cur
 </div>
 <div class="grid" style="margin-top:10px">
 <div><label>Length in seconds (optional)</label><input id="len" type="number" min="10" placeholder="preset default"></div>
-<div><label>Chapter captions</label><select id="ch"><option value="">Format default</option><option value="auto">Auto</option><option value="none">Off</option><option value="year">By year</option><option value="season">By season</option><option value="month">By month</option><option value="event">By event / place</option></select></div>
+<div><label>Chapter captions</label><select id="ch"><option value="">Format default</option><option value="auto">Auto</option><option value="none">Off</option><option value="year">By year</option><option value="season">By season</option><option value="month">By month</option><option value="event">By event / place</option></select>
+<div id="chapter-caption-hint" class="mut hide">After previewing, set an optional caption for each photo or video. Leave blank to use the chapter caption.</div></div>
 <div><label>Music</label><select id="mus"><option value="">Random from my library</option><option value="none">No music</option></select></div>
 <div><label>Music starts</label><select id="mpl"><option value="">Setting default</option><option value="start">From the beginning</option><option value="after_title">After the title card</option><option value="random">At a random point in the song</option></select></div>
 <div><label>Music volume %</label><input id="mvol" type="number" min="0" max="200" placeholder="100"></div>
@@ -2603,8 +2637,20 @@ function viewOk(it) {
   if (v === "spare") { return it.spare; }
   return true;
 }
+function chapterCaptionsActive() {
+  return ["auto", "year", "season", "month", "event"].indexOf(el("ch").value) >= 0;
+}
+function updateChapterCaptionFields() {
+  var active = chapterCaptionsActive();
+  el("chapter-caption-hint").classList.toggle("hide", !active);
+  document.querySelectorAll("#revgrid .clip-caption").forEach(function (field) {
+    field.classList.toggle("hide", !active);
+  });
+}
+el("ch").onchange = updateChapterCaptionFields;
 function updateReview() {
   if (!rev) { return; }
+  updateChapterCaptionFields();
   var n = checkedIds().length, secs = estimateSeconds(rev.items, rev.on, rev.title);
   el("revsum").textContent = "Showing " + rev.items.length + " candidates (" + rev.main + " suggested, " + (rev.items.length - rev.main) +
     " spares). Ticked: " + n + ", about " + fmtTime(secs) + " of film. The suggested set is about " + fmtTime(rev.suggested) + ".";
@@ -2628,12 +2674,21 @@ function makeTile(it, npeople) {
   var meta = document.createElement("div"); meta.className = "meta";
   meta.textContent = it.taken.slice(0, 10) + (it.place ? " - " + it.place : "") + (it.kind === "VIDEO" ? " - video " + fmtTime(it.duration) : "") +
     (npeople > 1 ? " - " + it.hits + "/" + npeople + " people" : "");
+  var caption = document.createElement("label"); caption.className = "clip-caption hide";
+  caption.textContent = "Caption for this " + (it.kind === "VIDEO" ? "video" : "photo");
+  var captionInput = document.createElement("input"); captionInput.type = "text"; captionInput.maxLength = 100;
+  captionInput.placeholder = "Use chapter caption";
+  captionInput.value = it.caption || "";
+  captionInput.setAttribute("aria-label", "Chapter caption for " + (it.kind === "VIDEO" ? "video" : "photo") +
+    " from " + it.taken.slice(0, 10));
+  captionInput.oninput = function () { it.caption = captionInput.value; };
+  caption.appendChild(captionInput);
   var acts = document.createElement("div"); acts.className = "acts";
   var vw = document.createElement("a"); vw.textContent = it.kind === "VIDEO" ? "Play" : "View"; vw.target = "_blank";
   vw.href = (it.kind === "VIDEO" ? "/video/" : "/thumb/") + it.id;
   var nv = document.createElement("button"); nv.className = "sec"; nv.type = "button"; nv.textContent = "Never use";
   nv.onclick = function () { api("/api/reject", {ids: [it.id]}).then(function () { rev.on[it.id] = false; nv.textContent = "Excluded"; updateReview(); loadRejected(); }); };
-  acts.appendChild(vw); acts.appendChild(nv); d.appendChild(meta); d.appendChild(acts);
+  acts.appendChild(vw); acts.appendChild(nv); d.appendChild(meta); d.appendChild(caption); d.appendChild(acts);
   return d;
 }
 function showPreview(token) {
@@ -2707,6 +2762,13 @@ el("revnone").onclick = function () { rev.on = {}; updateReview(); };
 el("revgo").onclick = function () {
   var ids = checkedIds(); if (!ids.length) { return; }
   var f = form(); f.PREVIEW_TOKEN = rev.token; f.PICK_IDS = ids;
+  if (chapterCaptionsActive()) {
+    f.PICK_CAPTIONS = {};
+    rev.items.forEach(function (it) {
+      var caption = (it.caption || "").trim();
+      if (rev.on[it.id] && caption) { f.PICK_CAPTIONS[it.id] = caption; }
+    });
+  }
   api("/api/run", f).then(function (r) {
     if (r._status === 404 || r._status === 400) { alert(r.error); return; }
     if (r._status === 409) { alert("A job is already running."); }
@@ -3256,11 +3318,16 @@ class Web(BaseHTTPRequestHandler):
                 ids = [i for i in as_list(body.get("PICK_IDS")) if isinstance(i, str) and ID_RE.fullmatch(i)]
                 if not ids:
                     return self.send(400, {"error": "Tick at least one clip to use."})
+                valid_ids = {it["id"] for it in session["items"] if it["id"] in ids}
+                try:
+                    clip_captions = validate_clip_captions(body.get("PICK_CAPTIONS"), valid_ids)
+                except UserError as e:
+                    return self.send(400, {"error": str(e)})
                 ov["PERSON_ID"], ov["PERSON_NAME"] = ",".join(session["person_ids"]), ", ".join(session["people"])
                 ov["CITY"], ov["STATE"] = location_json(session.get("city")), location_json(session.get("state"))
                 ov["LOCATION_ONLY"] = "true" if not session["person_ids"] else ""
                 ov["LOCATION_FILTERS_SET"] = "true"
-                picked = (session, ids)
+                picked = (session, ids, clip_captions)
             LOGBUF.clear()
             threading.Thread(target=lambda: _safe_job(ov, mode, picked), daemon=True).start()
             return self.send(200, {"started": True})

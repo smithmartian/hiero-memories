@@ -3,6 +3,7 @@ import sys
 import tempfile
 import types
 import unittest
+from datetime import datetime
 from email.message import Message
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -80,6 +81,57 @@ class LocationTests(unittest.TestCase):
             cfg, FakeImmich({"IMAGE": [{"id": "a001", "exifInfo": {"city": "Boston"}}]})
         )
         self.assertTrue(result["limited"])
+
+
+class ClipCaptionTests(unittest.TestCase):
+    def test_clip_captions_trim_and_omit_blank_values(self):
+        captions = memory.validate_clip_captions(
+            {"a001": "  Summer trip  ", "v001": "   "}, ["a001", "v001"]
+        )
+        self.assertEqual(captions, {"a001": "Summer trip"})
+
+    def test_clip_captions_reject_unknown_ids_and_oversized_text(self):
+        with self.assertRaises(memory.UserError):
+            memory.validate_clip_captions({"x001": "Caption"}, ["a001"])
+        with self.assertRaises(memory.UserError):
+            memory.validate_clip_captions({"a001": "x" * 101}, ["a001"])
+
+    def test_render_uses_custom_captions_for_photos_and_videos(self):
+        class Api:
+            def download_video(self, asset_id, path, max_mb):
+                with open(path, "wb") as output:
+                    output.write(b"video")
+                return True
+
+        def make_canvas(source, destination, cfg, box=None):
+            with open(destination, "wb") as output:
+                output.write(b"canvas")
+
+        def write_movie(cfg, args):
+            with open(args[-1], "wb") as output:
+                output.write(b"movie")
+
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = SimpleNamespace(photo_quality="preview", width=1280, name_labels="off", title_seconds=0,
+                                 memory_mode="range", cities=[], states=[], output_dir=directory,
+                                 chapter_seconds=2.5, photo_seconds=3.5, video_seconds=5, max_video_mb=300,
+                                 music_file="none", face_aware=False)
+            clips = [
+                SimpleNamespace(id="a001", kind="IMAGE", t=datetime(2024, 1, 1), preview_path="preview",
+                                box=None, place=None),
+                SimpleNamespace(id="v001", kind="VIDEO", t=datetime(2024, 2, 1), duration=5, place=None),
+            ]
+            shown = []
+            with patch.object(memory, "make_caption", side_effect=lambda cfg, text, path: shown.append(text)), \
+                    patch.object(memory, "make_canvas", side_effect=make_canvas), \
+                    patch.object(memory, "render_still"), patch.object(memory, "render_clip"), \
+                    patch.object(memory, "probe_duration", return_value=5), \
+                    patch.object(memory, "pick_music", return_value=None), \
+                    patch.object(memory, "ff", side_effect=write_movie):
+                memory.render_all(cfg, Api(), clips, [], memory.random.Random(1), directory,
+                                  {0: "Automatic photo", 1: "Automatic video"}, [],
+                                  {"a001": "Custom photo", "v001": "Custom video"})
+            self.assertEqual(shown, ["Custom photo", "Custom video"])
 
 
 class RequestOriginTests(unittest.TestCase):
