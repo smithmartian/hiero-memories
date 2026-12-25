@@ -72,6 +72,33 @@ def truthy(v):
     return str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
+def location_values(raw):
+    if isinstance(raw, (list, tuple)):
+        values = raw
+    else:
+        text = str(raw or "").strip()
+        if not text:
+            return []
+        try:
+            decoded = json.loads(text)
+        except ValueError:
+            decoded = None
+        values = decoded if isinstance(decoded, list) else [text]
+    seen, out = set(), []
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            value = value.strip()
+            key = value.casefold()
+            if key not in seen:
+                seen.add(key)
+                out.append(value)
+    return out
+
+
+def location_json(values):
+    return json.dumps(location_values(values), ensure_ascii=False)
+
+
 class Cfg:
     """Settings: this run > its format > saved on the web page > environment > default format > default."""
 
@@ -86,9 +113,10 @@ class Cfg:
         self.person_name, self.person_id = ("", "") if truthy(self.o.get("LOCATION_ONLY")) else \
             (g("PERSON_NAME"), g("PERSON_ID"))
         if truthy(self.o.get("LOCATION_FILTERS_SET")):
-            self.city, self.state = self.o.get("CITY", ""), self.o.get("STATE", "")
+            city, state = self.o.get("CITY", ""), self.o.get("STATE", "")
         else:
-            self.city, self.state = g("CITY"), g("STATE")
+            city, state = g("CITY"), g("STATE")
+        self.cities, self.states = location_values(city), location_values(state)
         self.people_mode = g("PEOPLE_MODE", "together").lower()
         self.group_percent = gf("GROUP_MIN_PERCENT", 0)
         self.memory_mode = g("MEMORY_MODE", "range").lower()
@@ -481,7 +509,11 @@ def people_title(names):
 
 
 def location_title(cfg):
-    return ", ".join(x for x in (cfg.city, cfg.state) if x)
+    def label(values):
+        if len(values) > 2:
+            return "%s, %s +%d more" % (values[0], values[1], len(values) - 2)
+        return ", ".join(values)
+    return " - ".join(x for x in (label(cfg.cities), label(cfg.states)) if x)
 
 
 def memory_title(names, cfg):
@@ -492,9 +524,48 @@ def memory_title(names, cfg):
 
 def history_key(pids, cfg):
     key = "+".join(sorted(pids))
-    if cfg.city or cfg.state:
-        key += "|city=%s|state=%s" % ((cfg.city or "").casefold(), (cfg.state or "").casefold())
+    if cfg.cities or cfg.states:
+        cities = sorted(x.casefold() for x in cfg.cities)
+        states = sorted(x.casefold() for x in cfg.states)
+        if len(cities) <= 1 and len(states) <= 1:
+            key += "|city=%s|state=%s" % (cities[0] if cities else "", states[0] if states else "")
+        else:
+            key += "|locations=" + json.dumps([cities, states], ensure_ascii=True, separators=(",", ":"))
     return key
+
+
+def location_search_plan(cfg):
+    cities, states = cfg.cities, cfg.states
+    if cities and states:
+        if len(cities) == 1 and len(states) == 1:
+            return [(cities[0], states[0])]
+        if len(cities) <= len(states):
+            return [(city, None) for city in cities]
+        return [(None, state) for state in states]
+    if cities:
+        return [(city, None) for city in cities]
+    if states:
+        return [(None, state) for state in states]
+    return [(None, None)]
+
+
+def location_matches(asset, cities, states):
+    exif = asset.get("exifInfo") or {}
+    city = str(exif.get("city") or "").strip().casefold()
+    state = str(exif.get("state") or "").strip().casefold()
+    return (not cities or city in cities) and (not states or state in states)
+
+
+def search_location_assets(cfg, api, person_ids, kind, after, before, cap, exif=True):
+    found = {}
+    with_exif = exif or bool(cfg.cities or cfg.states)
+    city_values = {x.casefold() for x in cfg.cities}
+    state_values = {x.casefold() for x in cfg.states}
+    for city, state in location_search_plan(cfg):
+        for asset in api.search(person_ids, kind, after, before, cap, exif=with_exif, city=city, state=state):
+            if location_matches(asset, city_values, state_values):
+                found[asset["id"]] = asset
+    return list(found.values())
 
 
 def weight(cfg, c):
@@ -778,7 +849,7 @@ def search_pool(cfg, api, pids, kind, windows, need):
     if not n or n == 1 or need >= n:  # one search: Immich returns assets matching all supplied filters
         found = {}
         for after, before in windows:
-            for a in api.search(pids, kind, after, before, cap, city=cfg.city, state=cfg.state):
+            for a in search_location_assets(cfg, api, pids, kind, after, before, cap):
                 found[a["id"]] = a
         cands = [Cand(a, kind) for a in found.values()]
         for c in cands:
@@ -789,7 +860,7 @@ def search_pool(cfg, api, pids, kind, windows, need):
     for k, pid in enumerate(pids, 1):
         log("  searching Immich for %s, person %d of %d" % ("photos" if kind == "IMAGE" else "videos", k, n))
         for after, before in windows:
-            for a in api.search([pid], kind, after, before, cap, city=cfg.city, state=cfg.state):
+            for a in search_location_assets(cfg, api, [pid], kind, after, before, cap):
                 found[a["id"]] = a
                 if (pid, a["id"]) not in seen:
                     seen.add((pid, a["id"]))
@@ -809,8 +880,8 @@ def group_counts(cfg, api, pids):
     for pid in pids:
         for kind in ("IMAGE", "VIDEO"):
             for after, before in windows:
-                for a in api.search([pid], kind, after, before, cfg.max_candidates, exif=False,
-                                    city=cfg.city, state=cfg.state):
+                for a in search_location_assets(cfg, api, [pid], kind, after, before, cfg.max_candidates,
+                                                exif=False):
                     if (pid, a["id"]) not in seen:
                         seen.add((pid, a["id"]))
                         hits[a["id"]] += 1
@@ -1340,6 +1411,7 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids):
             f.write("file '%s'\n" % s)
     safe_names = names[:3] + (["plus%d" % (len(names) - 3)] if len(names) > 3 else [])
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", "+".join(safe_names) if safe_names else person_title)
+    safe = safe[:80].rstrip("_") or "memories"
     tag = "on-this-day" if cfg.memory_mode == "on_this_day" else (re.sub(r"[^0-9A-Za-z]+", "-", period_label(cfg, chosen)).strip("-") or "memories")
     out = os.path.join(cfg.output_dir, "%s_%s_%s.mp4" % (safe, tag, datetime.now().strftime("%Y%m%d-%H%M%S")))
     os.makedirs(cfg.output_dir, exist_ok=True)
@@ -1434,7 +1506,7 @@ def resolve_people(cfg, api):
         ids_in = ids_in[:MAX_PEOPLE]
         return dedupe(ids_in, names_in[:len(ids_in)] if len(names_in) >= len(ids_in) else ids_in)
     if not names_in:
-        if cfg.city or cfg.state:
+        if cfg.cities or cfg.states:
             return [], []
         raise UserError("Set PERSON_NAME (or PERSON_ID). Use LIST_PEOPLE=true to list people.")
     ids, names = [], []
@@ -1599,7 +1671,7 @@ def make_preview(cfg, api):
         items = [preview_item(cfg, c) for c in chosen]
         token = "%012x" % random.SystemRandom().randrange(1 << 48)
         session = {"token": token, "created": datetime.now(timezone.utc).isoformat(), "people": names,
-                   "city": cfg.city, "state": cfg.state,
+                   "city": cfg.cities, "state": cfg.states,
                    "person_ids": pids, "need": need, "seed": seed, "extra_percent": cfg.preview_extra,
                    "main": sum(1 for it in items if not it["spare"]), "target_seconds": round(secs, 1),
                    "title_seconds": cfg.title_seconds, "photo_seconds": cfg.photo_seconds,
@@ -1703,7 +1775,7 @@ def run_once(cfg, api, picked=None):
         out, total, chosen = render_all(cfg, api, chosen, names, rng, work, captions, pids)
         log("Done: %s (%.0fs, %.1f MB)" % (out, total, os.path.getsize(out) / 1048576))
 
-        manifest = {"people": names, "person_ids": pids, "city": cfg.city, "state": cfg.state,
+        manifest = {"people": names, "person_ids": pids, "city": cfg.cities, "state": cfg.states,
                     "group_need": need, "seed": seed, "seconds": round(total, 1),
                     "created": datetime.now(timezone.utc).isoformat(), "memory_mode": cfg.memory_mode,
                     "chapters": list(captions.values()),
@@ -1732,7 +1804,7 @@ def run_once(cfg, api, picked=None):
                 log("Film is saved, but the upload to Immich failed: %s" % explain_error(e))
         prune_films(cfg)
         info = {"ok": True, "file": out, "seconds": round(total), "clips": len(chosen),
-                "people": names, "city": cfg.city, "state": cfg.state, "uploaded_asset_id": new_id}
+                "people": names, "city": cfg.cities, "state": cfg.states, "uploaded_asset_id": new_id}
         notify(cfg, "success", "Memory ready: " + memory_title(names, cfg),
                "%d clips, %ds. %s%s" % (len(chosen), round(total), os.path.basename(out), warn), info, out)
         return info
@@ -2152,8 +2224,12 @@ details.grp{border-top:1px solid var(--bd);padding:6px 0}details.grp>summary{cur
 <input id="gp" type="range" min="1" max="100" value="100" style="padding:0">
 <div class="row" style="margin-top:6px"><button id="gcount" class="sec">Show how many clips match</button><span id="gcmsg" class="mut"></span></div>
 <div id="gbars"></div></div></div>
-<div class="grid" style="grid-column:1/-1"><div><label>City (optional)</label><select id="city" size="6"><option value="">Any city</option></select></div>
-<div><label>State or region (optional)</label><select id="state" size="6"><option value="">Any state</option></select></div>
+<div class="grid" style="grid-column:1/-1"><div><label>City (optional; select any number)</label>
+<div class="row" style="margin-top:0"><button id="cityall" class="sec">Select all</button><button id="citynone" class="sec">Clear</button></div>
+<div id="city-list" class="plist">Loading cities...</div></div>
+<div><label>State or region (optional; select any number)</label>
+<div class="row" style="margin-top:0"><button id="stateall" class="sec">Select all</button><button id="statenone" class="sec">Clear</button></div>
+<div id="state-list" class="plist">Loading states...</div></div>
 <div id="locmsg" class="mut" style="grid-column:1/-1">City and state lists are based on the selected timeframe.</div></div>
 <div><label>Type</label><select id="mm"><option value="range">Timeframe</option><option value="on_this_day">On this day (past years)</option></select></div>
 <div><label>Format</label><select id="preset"><option value="landscape">Landscape, 2 min</option><option value="short">Landscape, 1 min</option><option value="reel">Phone reel, 30 s vertical</option><option value="film">Film, 3 min 1080p</option></select></div>
@@ -2271,9 +2347,10 @@ function toggle() { var otd = el("mm").value === "on_this_day"; document.querySe
 el("mm").onchange = function () { toggle(); scheduleLocations(); };
 function form() {
   var ps = Object.keys(chosen).map(function (k) { return chosen[k]; });
+  var cities = selectedLocationValues("city-list"), states = selectedLocationValues("state-list");
   return {PERSON_ID: ps.map(function (x) { return x.id; }).join(","), PERSON_NAME: ps.map(function (x) { return x.name; }).join(", "),
-    CITY: el("city").value, STATE: el("state").value,
-    LOCATION_ONLY: !ps.length && (el("city").value.trim() || el("state").value.trim()) ? "true" : "",
+    CITY: JSON.stringify(cities), STATE: JSON.stringify(states),
+    LOCATION_ONLY: !ps.length && (cities.length || states.length) ? "true" : "",
     LOCATION_FILTERS_SET: "true",
     GROUP_MIN_PERCENT: ps.length > 1 ? el("gp").value : "", MEMORY_MODE: el("mm").value, PRESET: el("preset").value,
     SAMPLE_MODE: el("sm").value, YEAR: el("year").value, DATE_FROM: el("from").value, DATE_TO: el("to").value, LAST_DAYS: el("last").value,
@@ -2283,18 +2360,35 @@ function form() {
 }
 var timer = null, rev = null, wantPreview = false, wantMore = false;
 var locationTimer = null, locationRequest = 0;
-var defaultCity = "", defaultState = "", cityTouched = false, stateTouched = false;
-function fillLocationOptions(id, values) {
-  var list = el(id), current = list.value, isCity = id === "city";
-  var touched = isCity ? cityTouched : stateTouched;
-  var defaultValue = isCity ? defaultCity : defaultState;
-  list.textContent = "";
-  var any = document.createElement("option"); any.value = ""; any.textContent = isCity ? "Any city" : "Any state"; list.appendChild(any);
-  values.forEach(function (value) {
-    var option = document.createElement("option"); option.value = value; option.textContent = value; list.appendChild(option);
+var defaultCities = [], defaultStates = [], cityTouched = false, stateTouched = false;
+function selectedLocationValues(id) {
+  var selected = [];
+  el(id).querySelectorAll("input[type=checkbox]").forEach(function (cb) {
+    if (cb.checked) { selected.push(cb.value); }
   });
-  function match(value) { return values.find(function (item) { return item.toLowerCase() === (value || "").toLowerCase(); }) || ""; }
-  list.value = match(current) || (!touched ? match(defaultValue) : "");
+  return selected;
+}
+function locationDefaults(value) { return Array.isArray(value) ? value : (value ? [value] : []); }
+function fillLocationOptions(id, values) {
+  var list = el(id), isCity = id === "city-list";
+  var touched = isCity ? cityTouched : stateTouched;
+  var selected = selectedLocationValues(id), defaults = isCity ? defaultCities : defaultStates;
+  function matching(wanted) {
+    var wantedSet = {};
+    wanted.forEach(function (value) { wantedSet[value.toLowerCase()] = true; });
+    return values.filter(function (value) { return wantedSet[value.toLowerCase()]; });
+  }
+  selected = matching(selected);
+  if (!selected.length && !touched) { selected = matching(defaults); }
+  list.textContent = "";
+  if (!values.length) { list.textContent = isCity ? "No cities found for this timeframe." : "No states found for this timeframe."; return; }
+  values.forEach(function (value) {
+    var label = document.createElement("label"), cb = document.createElement("input");
+    cb.type = "checkbox"; cb.value = value;
+    cb.checked = selected.some(function (item) { return item.toLowerCase() === value.toLowerCase(); });
+    cb.onchange = function () { if (isCity) { cityTouched = true; } else { stateTouched = true; } };
+    label.appendChild(cb); label.appendChild(document.createTextNode(value)); list.appendChild(label);
+  });
 }
 function refreshLocations() {
   var request = ++locationRequest;
@@ -2302,15 +2396,18 @@ function refreshLocations() {
   api("/api/locations", form()).then(function (r) {
     if (request !== locationRequest) { return; }
     if (r.error) {
-      fillLocationOptions("city", []); fillLocationOptions("state", []);
+      fillLocationOptions("city-list", []); fillLocationOptions("state-list", []);
       el("locmsg").textContent = "Could not load city/state lists: " + r.error; return;
     }
-    fillLocationOptions("city", r.cities || []);
-    fillLocationOptions("state", r.states || []);
+    fillLocationOptions("city-list", r.cities || []);
+    fillLocationOptions("state-list", r.states || []);
     var summary = (r.cities || []).length + " cities and " + (r.states || []).length + " states found for this timeframe.";
     el("locmsg").textContent = r.limited ? summary + " The list may be incomplete; raise MAX_CANDIDATES in Settings." : summary;
   }).catch(function (e) {
-    if (request === locationRequest) { el("locmsg").textContent = "Could not load city/state lists: " + e; }
+    if (request === locationRequest) {
+      fillLocationOptions("city-list", []); fillLocationOptions("state-list", []);
+      el("locmsg").textContent = "Could not load city/state lists: " + e;
+    }
   });
 }
 function scheduleLocations() {
@@ -2318,8 +2415,14 @@ function scheduleLocations() {
   locationRequest++;
   locationTimer = setTimeout(refreshLocations, 500);
 }
-el("city").onchange = function () { cityTouched = true; };
-el("state").onchange = function () { stateTouched = true; };
+function setAllLocations(id, checked) {
+  el(id).querySelectorAll("input[type=checkbox]").forEach(function (cb) { cb.checked = checked; });
+  if (id === "city-list") { cityTouched = true; } else { stateTouched = true; }
+}
+el("cityall").onclick = function () { setAllLocations("city-list", true); };
+el("citynone").onclick = function () { setAllLocations("city-list", false); };
+el("stateall").onclick = function () { setAllLocations("state-list", true); };
+el("statenone").onclick = function () { setAllLocations("state-list", false); };
 ["year", "from", "to", "last"].forEach(function (id) { el(id).addEventListener("input", scheduleLocations); });
 function fmtTime(sec) { var m = Math.floor(sec / 60), s = Math.round(sec % 60); if (s === 60) { m += 1; s = 0; } return m + ":" + (s < 10 ? "0" : "") + s; }
 function estimateSeconds(items, on, titleSec) {
@@ -2402,10 +2505,10 @@ function poll() {
   });
 }
 function hasMemoryTarget() {
-  return Object.keys(chosen).length || el("city").value.trim() || el("state").value.trim();
+  return Object.keys(chosen).length || selectedLocationValues("city-list").length || selectedLocationValues("state-list").length;
 }
 el("prev").onclick = function () {
-  if (!hasMemoryTarget()) { alert("Choose a person or enter a city or state."); return; }
+  if (!hasMemoryTarget()) { alert("Select a person, city, or state."); return; }
   var f = form(); f.PREVIEW_EXTRA_PERCENT = el("xp").value; f.DRY_RUN = "false";
   wantPreview = true;
   api("/api/preview", f).then(function (r) { if (r._status === 409) { wantPreview = false; alert("A job is already running."); } poll(); });
@@ -2432,7 +2535,7 @@ el("revgo").onclick = function () {
   });
 };
 el("go").onclick = function () {
-  if (!hasMemoryTarget()) { alert("Choose a person or enter a city or state."); return; }
+  if (!hasMemoryTarget()) { alert("Select a person, city, or state."); return; }
   api("/api/run", form()).then(function (r) { if (r._status === 409) { alert("A job is already running."); } poll(); });
 };
 function fmt(n) { return (n / 1048576).toFixed(1) + " MB"; }
@@ -2443,7 +2546,8 @@ function loadFilms() {
     list.forEach(function (f) {
       var d = document.createElement("div"); d.className = "film";
       var t = document.createElement("div"); t.innerHTML = "<b></b> <span class='mut'></span>";
-      var title = f.people.join(" & "), place = [f.city, f.state].filter(Boolean).join(", ");
+      var title = f.people.join(" & ");
+      var place = locationDefaults(f.city).concat(locationDefaults(f.state)).join(", ");
       if (place) { title += (title ? " - " : "") + place; }
       t.querySelector("b").textContent = (title || f.name.split("_")[0]) +
         (f.chapters.length ? " - " + f.chapters.length + " chapters" : "");
@@ -2550,9 +2654,15 @@ function saveSettings() {
     setMsg("Saved " + Object.keys(ch).length + " setting(s). Schedule changes apply within a minute; everything else on the next film.");
     loadSettings(); api("/api/people").then(function (p) {
       if (p.people && p.people.length) { fillPeople(p.people); }
-      defaultCity = p.city || ""; defaultState = p.state || "";
-      if (Object.prototype.hasOwnProperty.call(ch, "CITY")) { cityTouched = false; el("city").value = ""; }
-      if (Object.prototype.hasOwnProperty.call(ch, "STATE")) { stateTouched = false; el("state").value = ""; }
+      defaultCities = locationDefaults(p.city); defaultStates = locationDefaults(p.state);
+      if (Object.prototype.hasOwnProperty.call(ch, "CITY")) {
+        cityTouched = false;
+        el("city-list").querySelectorAll("input[type=checkbox]").forEach(function (cb) { cb.checked = false; });
+      }
+      if (Object.prototype.hasOwnProperty.call(ch, "STATE")) {
+        stateTouched = false;
+        el("state-list").querySelectorAll("input[type=checkbox]").forEach(function (cb) { cb.checked = false; });
+      }
       refreshLocations();
     });
   });
@@ -2619,7 +2729,7 @@ loadMusic();
 api("/api/people").then(function (p) {
   fillPeople(p.people || []);
   if (p.max_people) { maxPeople = p.max_people; }
-  defaultCity = p.city || ""; defaultState = p.state || "";
+  defaultCities = locationDefaults(p.city); defaultStates = locationDefaults(p.state);
   var want = p.default || [];
   allPeople.forEach(function (a) { if (want.indexOf(a.name) >= 0 && !chosen[a.id]) { chosen[a.id] = a; } });
   if (p.default_percent) { el("gp").value = p.default_percent; }
@@ -2651,10 +2761,11 @@ def list_films(cfg):
             continue
         p = os.path.join(cfg.output_dir, n)
         m = load_json(p[:-4] + ".json", {})
-        place = ", ".join(x for x in (m.get("city"), m.get("state")) if x)
+        cities, states = location_values(m.get("city")), location_values(m.get("state"))
+        place = ", ".join(cities + states)
         people = m.get("people") or ([] if place else [n.split("_")[0]])
         out.append({"name": n, "size": os.path.getsize(p), "people": people,
-                    "city": m.get("city"), "state": m.get("state"),
+                    "city": cities, "state": states,
                     "seconds": m.get("seconds", 0), "clips": len(m.get("assets", [])),
                     "chapters": m.get("chapters", []),
                     "created": m.get("created") or datetime.fromtimestamp(os.path.getmtime(p)).isoformat()})
@@ -2765,7 +2876,7 @@ class Web(BaseHTTPRequestHandler):
                 pct = int(cfg.group_percent) if cfg.group_percent > 0 else (1 if cfg.people_mode == "any" else 100)
                 return self.send(200, {"people": sorted(people, key=lambda p: p["name"].lower()), "default": defaults,
                                        "default_percent": pct, "max_people": MAX_PEOPLE,
-                                       "preview_extra": cfg.preview_extra, "city": cfg.city, "state": cfg.state})
+                                       "preview_extra": cfg.preview_extra, "city": cfg.cities, "state": cfg.states})
             except Exception as e:
                 return self.send(200, {"people": [], "error": "Could not reach Immich: %s" % e})
         if path == "/api/status":
@@ -2922,7 +3033,7 @@ class Web(BaseHTTPRequestHandler):
             ov = {k: v for k, v in (session.get("params") or {}).items() if k in WEB_KEYS}
             ov.update({"SAMPLE_SIZE": str(max(1, int(round(session["main"] * pct / 100.0)))),
                        "PERSON_ID": ",".join(session["person_ids"]), "PERSON_NAME": ", ".join(session["people"]),
-                       "CITY": session.get("city") or "", "STATE": session.get("state") or "",
+                       "CITY": location_json(session.get("city")), "STATE": location_json(session.get("state")),
                        "LOCATION_ONLY": "true" if not session["person_ids"] else "",
                        "LOCATION_FILTERS_SET": "true"})
             ov.pop("SEED", None)
@@ -2945,7 +3056,7 @@ class Web(BaseHTTPRequestHandler):
                 if not ids:
                     return self.send(400, {"error": "Tick at least one clip to use."})
                 ov["PERSON_ID"], ov["PERSON_NAME"] = ",".join(session["person_ids"]), ", ".join(session["people"])
-                ov["CITY"], ov["STATE"] = session.get("city") or "", session.get("state") or ""
+                ov["CITY"], ov["STATE"] = location_json(session.get("city")), location_json(session.get("state"))
                 ov["LOCATION_ONLY"] = "true" if not session["person_ids"] else ""
                 ov["LOCATION_FILTERS_SET"] = "true"
                 picked = (session, ids)
