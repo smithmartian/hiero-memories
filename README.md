@@ -1,6 +1,6 @@
 # Hiero Memories
 
-Makes video memories from the photos and videos of one person, or a group of people, in your Immich library. It picks a random, time-spread selection, avoids duplicates and low-quality shots, and renders an MP4 with title card, chapter captions, optional name labels and music. It runs as a small web page (default) or as a one-shot job.
+Makes video memories from the photos and videos of one person, a group of people, or a city/state in your Immich library. Location filters can be used alone or combined with people. It picks a random, time-spread selection, avoids duplicates and low-quality shots, and renders an MP4 with title card, chapter captions, optional name labels and music. It runs as a small web page (default) or as a one-shot job.
 
 ## Files
 
@@ -30,6 +30,7 @@ Needs Docker Compose 2.17 or newer with BuildKit. If the inline build is rejecte
 ## Using it
 
 - **People and groups.** Tick up to 12 people. With two or more, a slider sets how many of them must appear together: at 50% of 6 people a clip needs at least 3 of them. **Show how many clips match** draws a bar chart of what each threshold gives you, and clicking a bar selects it. Clips with more of the group are preferred.
+- **Places.** Enter a city, state/region, or both to make a location memory without selecting a person. You can also combine a location with one or more people to narrow the memory. Immich must have matching location metadata for the photos and videos.
 - **Choose clips yourself.** Pick "offer N% more candidates than the film needs" and press **Preview selection**. The app picks the clips the film would use, plus the extra percentage as spares (100% more means double, so a 40-clip film shows 80 to choose from). A review grid appears: the suggested clips are ticked, the spares are not. Tick or untick anything, play videos, press *Never use* on a photo you never want, and watch the running length. **Generate film from my selection** then renders exactly the ticked clips, nothing else. **Add more candidates** offers another batch of spares without losing your ticks, and the grid stays in date order. The running length uses the clip lengths of the format you had when you previewed. Previews change nothing until you generate, and the last five are kept.
 - **Timeframe.** A year, a date range, the last N days, or **On this day** (this week in every past year).
 - **Random sample.** *Spread* is random but evenly spread over time, *random* is pure random, *even* has no randomness. A seed repeats a selection. Photos used in earlier films are not reused until the pool runs out.
@@ -42,6 +43,8 @@ Needs Docker Compose 2.17 or newer with BuildKit. If the inline build is rejecte
 ## Settings
 
 Every environment variable is also on the page (Settings card). Values saved there live in the data volume and **win over Dockhand's variables** until you press *Reset to environment*. Per-film choices on the form win over both.
+
+`CITY` and `STATE` are optional Immich location filters. Set either or both; they work by themselves or together with `PERSON_NAME` / `PERSON_ID`.
 
 **Changing the port.** The page listens on port 8099 by default. Set `WEB_PORT=9000` (or any free port) in `.env` or Dockhand's variables and redeploy. The compose file publishes the same number on the host, so nothing else needs editing. With plain `docker run`, use `-e WEB_PORT=9000 -p 9000:9000`. Remember to update `PUBLIC_URL` and any reverse-proxy rule to match.
 

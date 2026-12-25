@@ -50,7 +50,7 @@ PRESETS = {
 }
 # settings the web form may override for a single run (never URLs or keys)
 MAX_PEOPLE = 12
-WEB_KEYS = {"PERSON_NAME", "PERSON_ID", "PEOPLE_MODE", "GROUP_MIN_PERCENT", "MEMORY_MODE", "PRESET", "YEAR", "DATE_FROM",
+WEB_KEYS = {"PERSON_NAME", "PERSON_ID", "CITY", "STATE", "LOCATION_ONLY", "PEOPLE_MODE", "GROUP_MIN_PERCENT", "MEMORY_MODE", "PRESET", "YEAR", "DATE_FROM",
             "DATE_TO", "LAST_DAYS", "TARGET_SECONDS", "SAMPLE_SIZE", "SAMPLE_MODE", "VIDEO_SHARE",
             "CHAPTERS", "DRY_RUN", "FAVORITES_ONLY", "SEED", "TITLE", "ORDER", "FACE_AWARE",
             "SKIP_CLOSED_EYES", "ON_THIS_DAY_WINDOW", "MUSIC_FILE", "NAME_LABELS", "MUSIC_PLACEMENT",
@@ -83,7 +83,9 @@ class Cfg:
         self.e_preset = {} if self.o.get("PRESET") else PRESETS.get(base, {})
         g, gi, gf, gb = self.g, self.gi, self.gf, self.gb
         self.url, self.key = g("IMMICH_URL"), g("IMMICH_API_KEY")
-        self.person_name, self.person_id = g("PERSON_NAME"), g("PERSON_ID")
+        self.person_name, self.person_id = ("", "") if truthy(self.o.get("LOCATION_ONLY")) else \
+            (g("PERSON_NAME"), g("PERSON_ID"))
+        self.city, self.state = g("CITY"), g("STATE")
         self.people_mode = g("PEOPLE_MODE", "together").lower()
         self.group_percent = gf("GROUP_MIN_PERCENT", 0)
         self.memory_mode = g("MEMORY_MODE", "range").lower()
@@ -234,14 +236,20 @@ class Immich:
         exact = [p for p in people if (p.get("name") or "").strip().lower() == name.lower()]
         return exact or people
 
-    def search(self, person_ids, kind, after, before, cap, exif=True):
+    def search(self, person_ids, kind, after, before, cap, exif=True, city=None, state=None):
         out, page = [], 1
         while True:
-            body = {"personIds": person_ids, "type": kind, "size": 1000, "page": page}
+            body = {"type": kind, "size": 1000, "page": page}
+            if person_ids:
+                body["personIds"] = person_ids
             if self.use_exif and exif:
                 body["withExif"] = True
             if self.visibility:
                 body["visibility"] = self.visibility
+            if city:
+                body["city"] = city
+            if state:
+                body["state"] = state
             if after:
                 body["takenAfter"] = after
             if before:
@@ -374,11 +382,12 @@ class Cand:
         w, h = ex.get("exifImageWidth"), ex.get("exifImageHeight")
         self.mp = (float(w) * float(h) / 1e6) if w and h else getattr(self, "mp", None)
         self.city = ex.get("city") or getattr(self, "city", None)
+        self.state = ex.get("state") or getattr(self, "state", None)
         self.country = ex.get("country") or getattr(self, "country", None)
 
     @property
     def place(self):
-        return ", ".join(x for x in (self.city, self.country) if x)
+        return ", ".join(x for x in (self.city, self.state, self.country) if x)
 
 
 def dhash(img):
@@ -468,6 +477,23 @@ def people_title(names):
     return "%s, %s, %s & %d more" % (names[0], names[1], names[2], len(names) - 3)
 
 
+def location_title(cfg):
+    return ", ".join(x for x in (cfg.city, cfg.state) if x)
+
+
+def memory_title(names, cfg):
+    people = people_title(names) if names else ""
+    place = location_title(cfg)
+    return " - ".join(x for x in (people, place) if x) or "Memories"
+
+
+def history_key(pids, cfg):
+    key = "+".join(sorted(pids))
+    if cfg.city or cfg.state:
+        key += "|city=%s|state=%s" % ((cfg.city or "").casefold(), (cfg.state or "").casefold())
+    return key
+
+
 def weight(cfg, c):
     w = max(1.0, cfg.favorite_boost) if c.fav else 1.0
     w *= 0.6 + 0.8 * c.share  # clips with more of the group in them are favored
@@ -519,8 +545,9 @@ class Chooser:
         self.rejected = Counter()
         self.need = group_need(cfg, len(self.target))
         self.verify_group = len(self.target) > 1 and self.need > 1
-        self.need_faces = (cfg.face_aware or cfg.min_face_fraction > 0 or cfg.skip_closed_eyes or self.verify_group
-                           or (cfg.name_labels in ("clips", "both") and len(self.target) > 1))
+        self.need_faces = bool(self.target) and (
+            cfg.face_aware or cfg.min_face_fraction > 0 or cfg.skip_closed_eyes or self.verify_group
+            or (cfg.name_labels in ("clips", "both") and len(self.target) > 1))
         self.faces_seen = self.faces_missing = 0
         self.eyes_on, self.eyes_checked, self.eyes_failed = cfg.skip_closed_eyes, 0, 0
 
@@ -726,21 +753,21 @@ def date_windows(cfg):
 def search_pool(cfg, api, pids, kind, windows, need):
     """Photos or videos with at least `need` of the chosen people in them."""
     n, cap = len(pids), cfg.max_candidates
-    if n == 1 or need >= n:  # one search: Immich returns assets that contain all of the listed people
+    if not n or n == 1 or need >= n:  # one search: Immich returns assets matching all supplied filters
         found = {}
         for after, before in windows:
-            for a in api.search(pids, kind, after, before, cap):
+            for a in api.search(pids, kind, after, before, cap, city=cfg.city, state=cfg.state):
                 found[a["id"]] = a
         cands = [Cand(a, kind) for a in found.values()]
         for c in cands:
-            c.hits, c.share = n, 1.0
+            c.hits, c.share = max(1, n), 1.0
         return cands
     found, seen = {}, set()
     hits = Counter()  # how many people's searches returned each asset
     for k, pid in enumerate(pids, 1):
         log("  searching Immich for %s, person %d of %d" % ("photos" if kind == "IMAGE" else "videos", k, n))
         for after, before in windows:
-            for a in api.search([pid], kind, after, before, cap):
+            for a in api.search([pid], kind, after, before, cap, city=cfg.city, state=cfg.state):
                 found[a["id"]] = a
                 if (pid, a["id"]) not in seen:
                     seen.add((pid, a["id"]))
@@ -760,7 +787,8 @@ def group_counts(cfg, api, pids):
     for pid in pids:
         for kind in ("IMAGE", "VIDEO"):
             for after, before in windows:
-                for a in api.search([pid], kind, after, before, cfg.max_candidates, exif=False):
+                for a in api.search([pid], kind, after, before, cfg.max_candidates, exif=False,
+                                    city=cfg.city, state=cfg.state):
                     if (pid, a["id"]) not in seen:
                         seen.add((pid, a["id"]))
                         hits[a["id"]] += 1
@@ -1204,13 +1232,13 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids):
         segs.append(path)
         total += secs
 
-    person_title = people_title(names)
+    person_title = memory_title(names, cfg)
     label = period_label(cfg, chosen)
     if cfg.title_seconds > 0:
         tp, tc, ts = [os.path.join(work, n) for n in ("title.jpg", "title_c.jpg", "seg_title.mp4")]
         if cfg.title:
             make_title(cfg, cfg.title, "", tp)
-        elif title_names:
+        elif title_names or not names:
             make_title(cfg, person_title, label, tp)
         else:
             make_title(cfg, label or "Memories", "", tp)
@@ -1288,7 +1316,8 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids):
     with open(listing, "w") as f:
         for s in segs:
             f.write("file '%s'\n" % s)
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", "+".join(names[:3] + (["plus%d" % (len(names) - 3)] if len(names) > 3 else [])))
+    safe_names = names[:3] + (["plus%d" % (len(names) - 3)] if len(names) > 3 else [])
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", "+".join(safe_names) if safe_names else person_title)
     tag = "on-this-day" if cfg.memory_mode == "on_this_day" else (re.sub(r"[^0-9A-Za-z]+", "-", period_label(cfg, chosen)).strip("-") or "memories")
     out = os.path.join(cfg.output_dir, "%s_%s_%s.mp4" % (safe, tag, datetime.now().strftime("%Y%m%d-%H%M%S")))
     os.makedirs(cfg.output_dir, exist_ok=True)
@@ -1383,6 +1412,8 @@ def resolve_people(cfg, api):
         ids_in = ids_in[:MAX_PEOPLE]
         return dedupe(ids_in, names_in[:len(ids_in)] if len(names_in) >= len(ids_in) else ids_in)
     if not names_in:
+        if cfg.city or cfg.state:
+            return [], []
         raise UserError("Set PERSON_NAME (or PERSON_ID). Use LIST_PEOPLE=true to list people.")
     ids, names = [], []
     for nm in names_in[:MAX_PEOPLE]:
@@ -1471,7 +1502,7 @@ def clip_seconds(cfg, c):
 
 def preview_item(cfg, c):
     return {"id": c.id, "kind": c.kind, "taken": c.t.isoformat(), "duration": round(c.duration, 1),
-            "place": c.place, "city": c.city, "country": c.country, "fav": c.fav, "hits": c.hits,
+            "place": c.place, "city": c.city, "state": c.state, "country": c.country, "fav": c.fav, "hits": c.hits,
             "group": c.group, "sharp": None if c.sharp is None else round(c.sharp, 1),
             "face_frac": c.face_frac, "box": list(c.box) if c.box else None,
             "present": sorted(c.present) if getattr(c, "present", None) is not None else None,
@@ -1485,7 +1516,7 @@ def extend_preview(cfg, api, session):
     api.visibility = None if cfg.include_archived else "timeline"
     pids = session["person_ids"]
     existing = {it["id"] for it in session["items"]}
-    hist, hkey = load_json(hist_path(cfg), {}), "+".join(sorted(pids))
+    hist, hkey = load_json(hist_path(cfg), {}), history_key(pids, cfg)
     used = (set(hist.get(hkey, {})) if cfg.avoid_reuse else set()) | existing
     rejected = load_rejected(cfg, api)
     work = os.path.join(cfg.data_dir, "work_preview")
@@ -1522,11 +1553,11 @@ def make_preview(cfg, api):
     api.visibility = None if cfg.include_archived else "timeline"
     pids, names = resolve_people(cfg, api)
     need = group_need(cfg, len(pids))
-    log("Preview for: %s%s" % (", ".join(names), "" if len(pids) == 1 else
+    log("Preview for: %s%s" % (memory_title(names, cfg), "" if len(pids) <= 1 else
         " - clips need at least %d of these %d people" % (need, len(pids))))
     seed = int(cfg.seed) if cfg.seed else random.SystemRandom().randrange(1 << 30)
     rng = random.Random(seed)
-    hist, hkey = load_json(hist_path(cfg), {}), "+".join(sorted(pids))
+    hist, hkey = load_json(hist_path(cfg), {}), history_key(pids, cfg)
     used = set(hist.get(hkey, {})) if cfg.avoid_reuse else set()
     rejected = load_rejected(cfg, api)
     work = os.path.join(cfg.data_dir, "work_preview")
@@ -1546,6 +1577,7 @@ def make_preview(cfg, api):
         items = [preview_item(cfg, c) for c in chosen]
         token = "%012x" % random.SystemRandom().randrange(1 << 48)
         session = {"token": token, "created": datetime.now(timezone.utc).isoformat(), "people": names,
+                   "city": cfg.city, "state": cfg.state,
                    "person_ids": pids, "need": need, "seed": seed, "extra_percent": cfg.preview_extra,
                    "main": sum(1 for it in items if not it["spare"]), "target_seconds": round(secs, 1),
                    "title_seconds": cfg.title_seconds, "photo_seconds": cfg.photo_seconds,
@@ -1570,7 +1602,7 @@ def clips_from_session(cfg, api, session, ids, work):
             continue
         stamp = {"id": it["id"], "localDateTime": it["taken"], "isFavorite": it["fav"], "duplicateId": it.get("group"),
                  "duration": "0:00:%06.3f" % (it.get("duration") or 0) if it["kind"] == "VIDEO" else "0:00:00.000",
-                 "exifInfo": {"city": it.get("city"), "country": it.get("country")}}
+                 "exifInfo": {"city": it.get("city"), "state": it.get("state"), "country": it.get("country")}}
         c = Cand(stamp, it["kind"])
         c.hits = it.get("hits") or 1
         c.share = c.hits / float(max(1, len(session["person_ids"])))
@@ -1599,13 +1631,17 @@ def run_once(cfg, api, picked=None):
     api.visibility = None if cfg.include_archived else "timeline"
     pids, names = resolve_people(cfg, api)
     need = group_need(cfg, len(pids))
-    log("People: %s (%s)%s" % (", ".join(names), ", ".join(pids), "" if len(pids) == 1 else
-        " - clips need at least %d of these %d people (%d%%)" % (need, len(pids), round(100.0 * need / len(pids)))))
+    if names:
+        log("People: %s (%s)%s" % (", ".join(names), ", ".join(pids), "" if len(pids) == 1 else
+            " - clips need at least %d of these %d people (%d%%)" % (
+                need, len(pids), round(100.0 * need / len(pids)))))
+    else:
+        log("Location: %s" % memory_title(names, cfg))
     seed = int(cfg.seed) if cfg.seed else random.SystemRandom().randrange(1 << 30)
     rng = random.Random(seed)
     log("Seed: %d (set SEED=%d to reproduce this selection)" % (seed, seed))
 
-    hist, hkey = load_json(hist_path(cfg), {}), "+".join(sorted(pids))
+    hist, hkey = load_json(hist_path(cfg), {}), history_key(pids, cfg)
     used = set(hist.get(hkey, {})) if cfg.avoid_reuse else set()
     rejected = load_rejected(cfg, api)
     work = os.path.join(cfg.data_dir, "work")
@@ -1633,8 +1669,10 @@ def run_once(cfg, api, picked=None):
             % (len(chosen), len(chosen) - n_v, n_v, secs, ", %d chapters" % len(captions) if captions else ""))
         if cfg.dry_run:
             for i, c in enumerate(chosen):
-                log("  %s  %-5s  %s  people=%d/%d sharp=%s face=%s%s%s" % (
-                    c.t.strftime("%Y-%m-%d %H:%M"), c.kind, c.id, c.hits, len(pids),
+                match = "people=%d/%d" % (c.hits, len(pids)) if pids else \
+                    "location=%s" % (c.place or location_title(cfg))
+                log("  %s  %-5s  %s  %s sharp=%s face=%s%s%s" % (
+                    c.t.strftime("%Y-%m-%d %H:%M"), c.kind, c.id, match,
                     "-" if c.sharp is None else "%.0f" % c.sharp,
                     "-" if c.face_frac is None else "%.2f" % c.face_frac,
                     "  fav" if c.fav else "", "  [chapter: %s]" % captions[i] if i in captions else ""))
@@ -1643,7 +1681,8 @@ def run_once(cfg, api, picked=None):
         out, total, chosen = render_all(cfg, api, chosen, names, rng, work, captions, pids)
         log("Done: %s (%.0fs, %.1f MB)" % (out, total, os.path.getsize(out) / 1048576))
 
-        manifest = {"people": names, "person_ids": pids, "group_need": need, "seed": seed, "seconds": round(total, 1),
+        manifest = {"people": names, "person_ids": pids, "city": cfg.city, "state": cfg.state,
+                    "group_need": need, "seed": seed, "seconds": round(total, 1),
                     "created": datetime.now(timezone.utc).isoformat(), "memory_mode": cfg.memory_mode,
                     "chapters": list(captions.values()),
                     "assets": [{"id": c.id, "type": c.kind, "taken": c.t.isoformat(), "place": c.place,
@@ -1671,8 +1710,8 @@ def run_once(cfg, api, picked=None):
                 log("Film is saved, but the upload to Immich failed: %s" % explain_error(e))
         prune_films(cfg)
         info = {"ok": True, "file": out, "seconds": round(total), "clips": len(chosen),
-                "people": names, "uploaded_asset_id": new_id}
-        notify(cfg, "success", "Memory ready: " + people_title(names),
+                "people": names, "city": cfg.city, "state": cfg.state, "uploaded_asset_id": new_id}
+        notify(cfg, "success", "Memory ready: " + memory_title(names, cfg),
                "%d clips, %ds. %s%s" % (len(chosen), round(total), os.path.basename(out), warn), info, out)
         return info
     finally:
@@ -1802,6 +1841,8 @@ SETTINGS = [
     S(G_CONN, "PUBLIC_URL", "text", "", "Address you use to open this page, e.g. http://192.168.0.20:8099. Adds a link to notifications."),
     S(G_PEOPLE, "PERSON_NAME", "text", "", "Default people, exactly as named in Immich, separated by commas, up to 12. Example: Emma, Liam, Ava"),
     S(G_PEOPLE, "PERSON_ID", "text", "", "Use instead of the names when people share a name. Comma-separated, up to 12."),
+    S(G_PEOPLE, "CITY", "text", "", "Only use photos and videos from this city. Can be combined with a person or used by itself."),
+    S(G_PEOPLE, "STATE", "text", "", "Only use photos and videos from this state or region. Can be combined with a person or used by itself."),
     S(G_PEOPLE, "GROUP_MIN_PERCENT", "number", "0", "With several people: only clips where at least this percent of them appear together (100 = everyone, 50 of 6 people = at least 3). Clips with more of the group are favored. 0 = use PEOPLE_MODE."),
     S(G_PEOPLE, "PEOPLE_MODE", "select", "together", "Older shortcut used when GROUP_MIN_PERCENT is 0: together = everyone must appear, any = at least one.", ["together", "any"]),
     S(G_TIME, "MEMORY_MODE", "select", "range", "range = a timeframe. on_this_day = this week in every past year.", ["range", "on_this_day"]),
@@ -2082,13 +2123,15 @@ details.grp{border-top:1px solid var(--bd);padding:6px 0}details.grp>summary{cur
 <h1>Hiero Memories</h1>
 <div class="card"><h2>Make a film</h2>
 <div class="grid">
-<div style="grid-column:1/-1"><label>People: pick one, or several for a group film</label>
+<div style="grid-column:1/-1"><label>People: pick one or several, or leave blank for a location memory</label>
 <input id="pq" placeholder="Search people...">
 <div id="plist" class="plist"></div><div id="psel" class="mut" style="margin-top:4px"></div>
 <div id="pgroup" class="hide" style="margin-top:10px"><label id="gpl"></label>
 <input id="gp" type="range" min="1" max="100" value="100" style="padding:0">
 <div class="row" style="margin-top:6px"><button id="gcount" class="sec">Show how many clips match</button><span id="gcmsg" class="mut"></span></div>
 <div id="gbars"></div></div></div>
+<div class="grid" style="grid-column:1/-1"><div><label>City (optional)</label><input id="city" placeholder="e.g. Boston"></div>
+<div><label>State or region (optional)</label><input id="state" placeholder="e.g. Massachusetts"></div></div>
 <div><label>Type</label><select id="mm"><option value="range">Timeframe</option><option value="on_this_day">On this day (past years)</option></select></div>
 <div><label>Format</label><select id="preset"><option value="landscape">Landscape, 2 min</option><option value="short">Landscape, 1 min</option><option value="reel">Phone reel, 30 s vertical</option><option value="film">Film, 3 min 1080p</option></select></div>
 <div><label>Selection</label><select id="sm"><option value="spread">Random, spread over time</option><option value="random">Fully random</option><option value="even">Evenly spaced, no randomness</option></select></div>
@@ -2206,6 +2249,8 @@ el("mm").onchange = toggle;
 function form() {
   var ps = Object.keys(chosen).map(function (k) { return chosen[k]; });
   return {PERSON_ID: ps.map(function (x) { return x.id; }).join(","), PERSON_NAME: ps.map(function (x) { return x.name; }).join(", "),
+    CITY: el("city").value, STATE: el("state").value,
+    LOCATION_ONLY: !ps.length && (el("city").value.trim() || el("state").value.trim()) ? "true" : "",
     GROUP_MIN_PERCENT: ps.length > 1 ? el("gp").value : "", MEMORY_MODE: el("mm").value, PRESET: el("preset").value,
     SAMPLE_MODE: el("sm").value, YEAR: el("year").value, DATE_FROM: el("from").value, DATE_TO: el("to").value, LAST_DAYS: el("last").value,
     TARGET_SECONDS: el("len").value, MUSIC_FILE: el("mus").value, MUSIC_PLACEMENT: el("mpl").value, MUSIC_VOLUME: el("mvol").value,
@@ -2293,8 +2338,11 @@ function poll() {
     if (wantPreview) { wantPreview = false; if (s.result && s.result.preview) { showPreview(s.result.preview); } }
   });
 }
+function hasMemoryTarget() {
+  return Object.keys(chosen).length || el("city").value.trim() || el("state").value.trim();
+}
 el("prev").onclick = function () {
-  if (!Object.keys(chosen).length) { alert("Pick at least one person first."); return; }
+  if (!hasMemoryTarget()) { alert("Choose a person or enter a city or state."); return; }
   var f = form(); f.PREVIEW_EXTRA_PERCENT = el("xp").value; f.DRY_RUN = "false";
   wantPreview = true;
   api("/api/preview", f).then(function (r) { if (r._status === 409) { wantPreview = false; alert("A job is already running."); } poll(); });
@@ -2321,7 +2369,7 @@ el("revgo").onclick = function () {
   });
 };
 el("go").onclick = function () {
-  if (!Object.keys(chosen).length) { alert("Pick at least one person first."); return; }
+  if (!hasMemoryTarget()) { alert("Choose a person or enter a city or state."); return; }
   api("/api/run", form()).then(function (r) { if (r._status === 409) { alert("A job is already running."); } poll(); });
 };
 function fmt(n) { return (n / 1048576).toFixed(1) + " MB"; }
@@ -2332,7 +2380,10 @@ function loadFilms() {
     list.forEach(function (f) {
       var d = document.createElement("div"); d.className = "film";
       var t = document.createElement("div"); t.innerHTML = "<b></b> <span class='mut'></span>";
-      t.querySelector("b").textContent = f.people.join(" & ") + (f.chapters.length ? " - " + f.chapters.length + " chapters" : "");
+      var title = f.people.join(" & "), place = [f.city, f.state].filter(Boolean).join(", ");
+      if (place) { title += (title ? " - " : "") + place; }
+      t.querySelector("b").textContent = (title || f.name.split("_")[0]) +
+        (f.chapters.length ? " - " + f.chapters.length + " chapters" : "");
       t.querySelector("span").textContent = f.created.slice(0, 16).replace("T", " ") + " - " + Math.round(f.seconds) + " s - " + f.clips + " clips - " + fmt(f.size);
       var v = document.createElement("video"); v.controls = true; v.preload = "metadata"; v.src = "/films/" + encodeURIComponent(f.name);
       var row = document.createElement("div"); row.className = "row";
@@ -2499,6 +2550,8 @@ loadMusic();
 api("/api/people").then(function (p) {
   fillPeople(p.people || []);
   if (p.max_people) { maxPeople = p.max_people; }
+  if (!el("city").value) { el("city").value = p.city || ""; }
+  if (!el("state").value) { el("state").value = p.state || ""; }
   var want = p.default || [];
   allPeople.forEach(function (a) { if (want.indexOf(a.name) >= 0 && !chosen[a.id]) { chosen[a.id] = a; } });
   if (p.default_percent) { el("gp").value = p.default_percent; }
@@ -2529,7 +2582,10 @@ def list_films(cfg):
             continue
         p = os.path.join(cfg.output_dir, n)
         m = load_json(p[:-4] + ".json", {})
-        out.append({"name": n, "size": os.path.getsize(p), "people": m.get("people") or [n.split("_")[0]],
+        place = ", ".join(x for x in (m.get("city"), m.get("state")) if x)
+        people = m.get("people") or ([] if place else [n.split("_")[0]])
+        out.append({"name": n, "size": os.path.getsize(p), "people": people,
+                    "city": m.get("city"), "state": m.get("state"),
                     "seconds": m.get("seconds", 0), "clips": len(m.get("assets", [])),
                     "chapters": m.get("chapters", []),
                     "created": m.get("created") or datetime.fromtimestamp(os.path.getmtime(p)).isoformat()})
@@ -2640,7 +2696,7 @@ class Web(BaseHTTPRequestHandler):
                 pct = int(cfg.group_percent) if cfg.group_percent > 0 else (1 if cfg.people_mode == "any" else 100)
                 return self.send(200, {"people": sorted(people, key=lambda p: p["name"].lower()), "default": defaults,
                                        "default_percent": pct, "max_people": MAX_PEOPLE,
-                                       "preview_extra": cfg.preview_extra})
+                                       "preview_extra": cfg.preview_extra, "city": cfg.city, "state": cfg.state})
             except Exception as e:
                 return self.send(200, {"people": [], "error": "Could not reach Immich: %s" % e})
         if path == "/api/status":
@@ -2796,7 +2852,9 @@ class Web(BaseHTTPRequestHandler):
                 pct = 50
             ov = {k: v for k, v in (session.get("params") or {}).items() if k in WEB_KEYS}
             ov.update({"SAMPLE_SIZE": str(max(1, int(round(session["main"] * pct / 100.0)))),
-                       "PERSON_ID": ",".join(session["person_ids"]), "PERSON_NAME": ", ".join(session["people"])})
+                       "PERSON_ID": ",".join(session["person_ids"]), "PERSON_NAME": ", ".join(session["people"]),
+                       "CITY": session.get("city") or "", "STATE": session.get("state") or "",
+                       "LOCATION_ONLY": "true" if not session["person_ids"] else ""})
             ov.pop("SEED", None)
             LOGBUF.clear()
             threading.Thread(target=lambda: _safe_job(ov, "more", session), daemon=True).start()
@@ -2817,6 +2875,8 @@ class Web(BaseHTTPRequestHandler):
                 if not ids:
                     return self.send(400, {"error": "Tick at least one clip to use."})
                 ov["PERSON_ID"], ov["PERSON_NAME"] = ",".join(session["person_ids"]), ", ".join(session["people"])
+                ov["CITY"], ov["STATE"] = session.get("city") or "", session.get("state") or ""
+                ov["LOCATION_ONLY"] = "true" if not session["person_ids"] else ""
                 picked = (session, ids)
             LOGBUF.clear()
             threading.Thread(target=lambda: _safe_job(ov, mode, picked), daemon=True).start()
