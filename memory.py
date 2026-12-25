@@ -50,7 +50,7 @@ PRESETS = {
 }
 # settings the web form may override for a single run (never URLs or keys)
 MAX_PEOPLE = 12
-WEB_KEYS = {"PERSON_NAME", "PERSON_ID", "CITY", "STATE", "LOCATION_ONLY", "PEOPLE_MODE", "GROUP_MIN_PERCENT", "MEMORY_MODE", "PRESET", "YEAR", "DATE_FROM",
+WEB_KEYS = {"PERSON_NAME", "PERSON_ID", "CITY", "STATE", "LOCATION_ONLY", "LOCATION_FILTERS_SET", "PEOPLE_MODE", "GROUP_MIN_PERCENT", "MEMORY_MODE", "PRESET", "YEAR", "DATE_FROM",
             "DATE_TO", "LAST_DAYS", "TARGET_SECONDS", "SAMPLE_SIZE", "SAMPLE_MODE", "VIDEO_SHARE",
             "CHAPTERS", "DRY_RUN", "FAVORITES_ONLY", "SEED", "TITLE", "ORDER", "FACE_AWARE",
             "SKIP_CLOSED_EYES", "ON_THIS_DAY_WINDOW", "MUSIC_FILE", "NAME_LABELS", "MUSIC_PLACEMENT",
@@ -85,7 +85,10 @@ class Cfg:
         self.url, self.key = g("IMMICH_URL"), g("IMMICH_API_KEY")
         self.person_name, self.person_id = ("", "") if truthy(self.o.get("LOCATION_ONLY")) else \
             (g("PERSON_NAME"), g("PERSON_ID"))
-        self.city, self.state = g("CITY"), g("STATE")
+        if truthy(self.o.get("LOCATION_FILTERS_SET")):
+            self.city, self.state = self.o.get("CITY", ""), self.o.get("STATE", "")
+        else:
+            self.city, self.state = g("CITY"), g("STATE")
         self.people_mode = g("PEOPLE_MODE", "together").lower()
         self.group_percent = gf("GROUP_MIN_PERCENT", 0)
         self.memory_mode = g("MEMORY_MODE", "range").lower()
@@ -2149,9 +2152,9 @@ details.grp{border-top:1px solid var(--bd);padding:6px 0}details.grp>summary{cur
 <input id="gp" type="range" min="1" max="100" value="100" style="padding:0">
 <div class="row" style="margin-top:6px"><button id="gcount" class="sec">Show how many clips match</button><span id="gcmsg" class="mut"></span></div>
 <div id="gbars"></div></div></div>
-<div class="grid" style="grid-column:1/-1"><div><label>City (optional)</label><input id="city" list="city-options" placeholder="Choose or type a city"><datalist id="city-options"></datalist></div>
-<div><label>State or region (optional)</label><input id="state" list="state-options" placeholder="Choose or type a state"><datalist id="state-options"></datalist></div>
-<div id="locmsg" class="mut" style="grid-column:1/-1">Location suggestions are based on the selected timeframe.</div></div>
+<div class="grid" style="grid-column:1/-1"><div><label>City (optional)</label><select id="city" size="6"><option value="">Any city</option></select></div>
+<div><label>State or region (optional)</label><select id="state" size="6"><option value="">Any state</option></select></div>
+<div id="locmsg" class="mut" style="grid-column:1/-1">City and state lists are based on the selected timeframe.</div></div>
 <div><label>Type</label><select id="mm"><option value="range">Timeframe</option><option value="on_this_day">On this day (past years)</option></select></div>
 <div><label>Format</label><select id="preset"><option value="landscape">Landscape, 2 min</option><option value="short">Landscape, 1 min</option><option value="reel">Phone reel, 30 s vertical</option><option value="film">Film, 3 min 1080p</option></select></div>
 <div><label>Selection</label><select id="sm"><option value="spread">Random, spread over time</option><option value="random">Fully random</option><option value="even">Evenly spaced, no randomness</option></select></div>
@@ -2271,6 +2274,7 @@ function form() {
   return {PERSON_ID: ps.map(function (x) { return x.id; }).join(","), PERSON_NAME: ps.map(function (x) { return x.name; }).join(", "),
     CITY: el("city").value, STATE: el("state").value,
     LOCATION_ONLY: !ps.length && (el("city").value.trim() || el("state").value.trim()) ? "true" : "",
+    LOCATION_FILTERS_SET: "true",
     GROUP_MIN_PERCENT: ps.length > 1 ? el("gp").value : "", MEMORY_MODE: el("mm").value, PRESET: el("preset").value,
     SAMPLE_MODE: el("sm").value, YEAR: el("year").value, DATE_FROM: el("from").value, DATE_TO: el("to").value, LAST_DAYS: el("last").value,
     TARGET_SECONDS: el("len").value, MUSIC_FILE: el("mus").value, MUSIC_PLACEMENT: el("mpl").value, MUSIC_VOLUME: el("mvol").value,
@@ -2279,11 +2283,18 @@ function form() {
 }
 var timer = null, rev = null, wantPreview = false, wantMore = false;
 var locationTimer = null, locationRequest = 0;
+var defaultCity = "", defaultState = "", cityTouched = false, stateTouched = false;
 function fillLocationOptions(id, values) {
-  var list = el(id); list.textContent = "";
+  var list = el(id), current = list.value, isCity = id === "city";
+  var touched = isCity ? cityTouched : stateTouched;
+  var defaultValue = isCity ? defaultCity : defaultState;
+  list.textContent = "";
+  var any = document.createElement("option"); any.value = ""; any.textContent = isCity ? "Any city" : "Any state"; list.appendChild(any);
   values.forEach(function (value) {
-    var option = document.createElement("option"); option.value = value; list.appendChild(option);
+    var option = document.createElement("option"); option.value = value; option.textContent = value; list.appendChild(option);
   });
+  function match(value) { return values.find(function (item) { return item.toLowerCase() === (value || "").toLowerCase(); }) || ""; }
+  list.value = match(current) || (!touched ? match(defaultValue) : "");
 }
 function refreshLocations() {
   var request = ++locationRequest;
@@ -2291,15 +2302,15 @@ function refreshLocations() {
   api("/api/locations", form()).then(function (r) {
     if (request !== locationRequest) { return; }
     if (r.error) {
-      fillLocationOptions("city-options", []); fillLocationOptions("state-options", []);
-      el("locmsg").textContent = "Could not load location suggestions: " + r.error; return;
+      fillLocationOptions("city", []); fillLocationOptions("state", []);
+      el("locmsg").textContent = "Could not load city/state lists: " + r.error; return;
     }
-    fillLocationOptions("city-options", r.cities || []);
-    fillLocationOptions("state-options", r.states || []);
+    fillLocationOptions("city", r.cities || []);
+    fillLocationOptions("state", r.states || []);
     var summary = (r.cities || []).length + " cities and " + (r.states || []).length + " states found for this timeframe.";
     el("locmsg").textContent = r.limited ? summary + " The list may be incomplete; raise MAX_CANDIDATES in Settings." : summary;
   }).catch(function (e) {
-    if (request === locationRequest) { el("locmsg").textContent = "Could not load location suggestions: " + e; }
+    if (request === locationRequest) { el("locmsg").textContent = "Could not load city/state lists: " + e; }
   });
 }
 function scheduleLocations() {
@@ -2307,6 +2318,8 @@ function scheduleLocations() {
   locationRequest++;
   locationTimer = setTimeout(refreshLocations, 500);
 }
+el("city").onchange = function () { cityTouched = true; };
+el("state").onchange = function () { stateTouched = true; };
 ["year", "from", "to", "last"].forEach(function (id) { el(id).addEventListener("input", scheduleLocations); });
 function fmtTime(sec) { var m = Math.floor(sec / 60), s = Math.round(sec % 60); if (s === 60) { m += 1; s = 0; } return m + ":" + (s < 10 ? "0" : "") + s; }
 function estimateSeconds(items, on, titleSec) {
@@ -2535,7 +2548,13 @@ function saveSettings() {
   api("/api/settings", {set: ch}).then(function (r) {
     if (r.error) { setMsg("Not saved: " + r.error); return; }
     setMsg("Saved " + Object.keys(ch).length + " setting(s). Schedule changes apply within a minute; everything else on the next film.");
-    loadSettings(); api("/api/people").then(function (p) { if (p.people && p.people.length) { fillPeople(p.people); } });
+    loadSettings(); api("/api/people").then(function (p) {
+      if (p.people && p.people.length) { fillPeople(p.people); }
+      defaultCity = p.city || ""; defaultState = p.state || "";
+      if (Object.prototype.hasOwnProperty.call(ch, "CITY")) { cityTouched = false; el("city").value = ""; }
+      if (Object.prototype.hasOwnProperty.call(ch, "STATE")) { stateTouched = false; el("state").value = ""; }
+      refreshLocations();
+    });
   });
 }
 el("settest").onclick = function () {
@@ -2600,8 +2619,7 @@ loadMusic();
 api("/api/people").then(function (p) {
   fillPeople(p.people || []);
   if (p.max_people) { maxPeople = p.max_people; }
-  if (!el("city").value) { el("city").value = p.city || ""; }
-  if (!el("state").value) { el("state").value = p.state || ""; }
+  defaultCity = p.city || ""; defaultState = p.state || "";
   var want = p.default || [];
   allPeople.forEach(function (a) { if (want.indexOf(a.name) >= 0 && !chosen[a.id]) { chosen[a.id] = a; } });
   if (p.default_percent) { el("gp").value = p.default_percent; }
@@ -2612,9 +2630,9 @@ api("/api/people").then(function (p) {
     xs.value = p.preview_extra;
   }
   renderPeople();
+  refreshLocations();
   if (p.error) { el("films").textContent = p.error; }
 });
-refreshLocations();
 loadRejected(); loadSettings();
 toggle(); loadFilms(); api("/api/status").then(function (s) { if (s.running) { poll(); } });
 </script></body></html>
@@ -2905,7 +2923,8 @@ class Web(BaseHTTPRequestHandler):
             ov.update({"SAMPLE_SIZE": str(max(1, int(round(session["main"] * pct / 100.0)))),
                        "PERSON_ID": ",".join(session["person_ids"]), "PERSON_NAME": ", ".join(session["people"]),
                        "CITY": session.get("city") or "", "STATE": session.get("state") or "",
-                       "LOCATION_ONLY": "true" if not session["person_ids"] else ""})
+                       "LOCATION_ONLY": "true" if not session["person_ids"] else "",
+                       "LOCATION_FILTERS_SET": "true"})
             ov.pop("SEED", None)
             LOGBUF.clear()
             threading.Thread(target=lambda: _safe_job(ov, "more", session), daemon=True).start()
@@ -2928,6 +2947,7 @@ class Web(BaseHTTPRequestHandler):
                 ov["PERSON_ID"], ov["PERSON_NAME"] = ",".join(session["person_ids"]), ", ".join(session["people"])
                 ov["CITY"], ov["STATE"] = session.get("city") or "", session.get("state") or ""
                 ov["LOCATION_ONLY"] = "true" if not session["person_ids"] else ""
+                ov["LOCATION_FILTERS_SET"] = "true"
                 picked = (session, ids)
             LOGBUF.clear()
             threading.Thread(target=lambda: _safe_job(ov, mode, picked), daemon=True).start()
