@@ -83,6 +83,59 @@ class LocationTests(unittest.TestCase):
         self.assertTrue(result["limited"])
 
 
+class LocationCoverageTests(unittest.TestCase):
+    class Chooser:
+        def __init__(self, *args):
+            self.rejected = {}
+            self.need_faces = False
+            self.faces_seen = 0
+            self.faces_missing = 0
+
+        def pick(self, candidates, quota):
+            return candidates[:quota]
+
+    def candidate(self, asset_id, kind, city, state):
+        return SimpleNamespace(id=asset_id, kind=kind, city=city, state=state, duration=5,
+                               t=datetime(2024, 1, 1), mp=2, fav=False)
+
+    def test_coverage_selects_photo_or_video_for_each_city_and_state(self):
+        cfg = SimpleNamespace(cities=["Boston", "Portland"], states=["MA", "ME"],
+                              photo_seconds=4, video_seconds=5)
+        candidates = [self.candidate("a001", "IMAGE", "Boston", "MA"),
+                      self.candidate("v001", "VIDEO", "Portland", "ME")]
+        selected, missing = memory.select_location_coverage(
+            cfg, self.Chooser(), candidates, memory.random.Random(1), max_clips=2
+        )
+        self.assertEqual({clip.id for clip in selected}, {"a001", "v001"})
+        self.assertFalse(missing)
+
+    def test_select_all_reserves_city_and_state_coverage_in_the_target(self):
+        cfg = SimpleNamespace(memory_mode="range", cities=["Boston", "Portland"], states=["MA", "ME"],
+                              sample_size=2, photo_seconds=4, video_seconds=5, video_share=0.5,
+                              title_seconds=0, favorites_only=False, min_megapixels=0,
+                              min_video_seconds=2, sample_mode="coverage", order="chronological")
+        images = [self.candidate("a001", "IMAGE", "Boston", "MA")]
+        videos = [self.candidate("v001", "VIDEO", "Portland", "ME")]
+        with patch.object(memory, "date_windows", return_value=[(None, None)]), \
+                patch.object(memory, "group_need", return_value=0), \
+                patch.object(memory, "search_pool", side_effect=lambda cfg, api, pids, kind, windows, need:
+                             images if kind == "IMAGE" else videos), \
+                patch.object(memory, "Chooser", self.Chooser):
+            chosen, _, _ = memory.select_all(
+                cfg, None, [], memory.random.Random(1), "", set(), set()
+            )
+        self.assertEqual({clip.id for clip in chosen}, {"a001", "v001"})
+
+    def test_coverage_reports_locations_missed_when_clip_limit_is_too_small(self):
+        cfg = SimpleNamespace(cities=["Boston", "Portland"], states=[], photo_seconds=4, video_seconds=5)
+        selected, missing = memory.select_location_coverage(
+            cfg, self.Chooser(), [self.candidate("a001", "IMAGE", "Boston", "MA")],
+            memory.random.Random(1), max_clips=1
+        )
+        self.assertEqual([clip.id for clip in selected], ["a001"])
+        self.assertEqual(missing, {("city", "portland")})
+
+
 class ClipCaptionTests(unittest.TestCase):
     def test_clip_captions_trim_and_omit_blank_values(self):
         captions = memory.validate_clip_captions(
@@ -96,7 +149,7 @@ class ClipCaptionTests(unittest.TestCase):
         with self.assertRaises(memory.UserError):
             memory.validate_clip_captions({"a001": "x" * 101}, ["a001"])
 
-    def test_render_uses_custom_captions_for_photos_and_videos(self):
+    def test_event_caption_repeats_on_each_photo_and_video(self):
         class Api:
             def download_video(self, asset_id, path, max_mb):
                 with open(path, "wb") as output:
@@ -115,11 +168,14 @@ class ClipCaptionTests(unittest.TestCase):
             cfg = SimpleNamespace(photo_quality="preview", width=1280, name_labels="off", title_seconds=0,
                                  memory_mode="range", cities=[], states=[], output_dir=directory,
                                  chapter_seconds=2.5, photo_seconds=3.5, video_seconds=5, max_video_mb=300,
-                                 music_file="none", face_aware=False)
+                                 music_file="none", face_aware=False, chapters="event")
             clips = [
                 SimpleNamespace(id="a001", kind="IMAGE", t=datetime(2024, 1, 1), preview_path="preview",
                                 box=None, place=None),
                 SimpleNamespace(id="v001", kind="VIDEO", t=datetime(2024, 2, 1), duration=5, place=None),
+                SimpleNamespace(id="a002", kind="IMAGE", t=datetime(2024, 3, 1), preview_path="preview",
+                                box=None, place=None),
+                SimpleNamespace(id="v002", kind="VIDEO", t=datetime(2024, 4, 1), duration=5, place=None),
             ]
             shown = []
             with patch.object(memory, "make_caption", side_effect=lambda cfg, text, path: shown.append(text)), \
@@ -129,9 +185,10 @@ class ClipCaptionTests(unittest.TestCase):
                     patch.object(memory, "pick_music", return_value=None), \
                     patch.object(memory, "ff", side_effect=write_movie):
                 memory.render_all(cfg, Api(), clips, [], memory.random.Random(1), directory,
-                                  {0: "Automatic photo", 1: "Automatic video"}, [],
+                                  {0: "Boston - January 2024"}, [],
                                   {"a001": "Custom photo", "v001": "Custom video"})
-            self.assertEqual(shown, ["Custom photo", "Custom video"])
+            self.assertEqual(shown, ["Custom photo", "Custom video",
+                                     "Boston - January 2024", "Boston - January 2024"])
 
 
 class RequestOriginTests(unittest.TestCase):

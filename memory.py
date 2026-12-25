@@ -611,7 +611,7 @@ def spread_order(cands, rng, buckets, cfg):
     if not cands:
         return []
     mode = cfg.sample_mode
-    if mode == "random":
+    if mode in ("random", "coverage"):
         return wshuffle(cands, rng, cfg)
     cs = sorted(cands, key=lambda c: c.t)
     t0 = cs[0].t
@@ -950,6 +950,50 @@ def group_counts(cfg, api, pids):
     return [sum(c for k2, c in by.items() if k2 >= k) for k in range(1, len(pids) + 1)]
 
 
+def clip_location_keys(clip):
+    found = set()
+    city, state = (clip.city or "").strip().casefold(), (clip.state or "").strip().casefold()
+    if city:
+        found.add(("city", city))
+    if state:
+        found.add(("state", state))
+    return found
+
+
+def select_location_coverage(cfg, chooser, candidates, rng, max_clips, budget=None):
+    required = {("city", value.casefold()) for value in cfg.cities}
+    required.update(("state", value.casefold()) for value in cfg.states)
+    uncovered = set(required)
+    available = list(candidates)
+    selected, spent = [], 0.0
+
+    def seconds(clip):
+        return cfg.photo_seconds if clip.kind == "IMAGE" else min(
+            cfg.video_seconds, clip.duration or cfg.video_seconds)
+
+    while uncovered and len(selected) < max_clips:
+        matching = []
+        for clip in available:
+            locations = clip_location_keys(clip) & uncovered
+            duration = seconds(clip)
+            if locations and (budget is None or spent + duration <= budget):
+                matching.append((clip, locations, duration))
+        if not matching:
+            break
+        best = max(len(locations) for _, locations, _ in matching)
+        choices = [(clip, locations, duration) for clip, locations, duration in matching
+                   if len(locations) == best]
+        clip, locations, duration = rng.choice(choices)
+        available.remove(clip)
+        picked = chooser.pick([clip], 1)
+        if not picked:
+            continue
+        selected.append(picked[0])
+        spent += duration
+        uncovered.difference_update(locations)
+    return selected, uncovered
+
+
 def select_all(cfg, api, pids, rng, work, used_ids, rejected, extra=0.0):
     windows = date_windows(cfg)
     if cfg.memory_mode == "on_this_day":
@@ -990,11 +1034,35 @@ def select_all(cfg, api, pids, rng, work, used_ids, rejected, extra=0.0):
     n_vid = min(int(round(n_total * cfg.video_share)), len(vids))
 
     chooser = Chooser(cfg, api, work, rng, pids)
-    got_vids = chooser.pick(vids, n_vid)
+    got_vids, got_imgs = [], []
+    if cfg.sample_mode == "coverage" and (cfg.cities or cfg.states):
+        reserved, _ = select_location_coverage(
+            cfg, chooser, imgs + vids, rng, n_total, None if cfg.sample_size else budget)
+        got_vids = [c for c in reserved if c.kind == "VIDEO"]
+        got_imgs = [c for c in reserved if c.kind == "IMAGE"]
+    chosen_ids = {c.id for c in got_vids + got_imgs}
+    video_slots = max(0, n_vid - len(got_vids))
+    if cfg.sample_size:
+        video_slots = min(video_slots, max(0, n_total - len(got_vids) - len(got_imgs)))
+    got_vids += chooser.pick([c for c in vids if c.id not in chosen_ids], video_slots)
     vid_secs = sum(min(cfg.video_seconds, c.duration) for c in got_vids)
     n_img = max(0, n_total - len(got_vids)) if cfg.sample_size else \
         int(max(0.0, budget - vid_secs) / cfg.photo_seconds + 0.999)
-    got_imgs = chooser.pick(imgs, n_img)
+    chosen_ids = {c.id for c in got_vids + got_imgs}
+    got_imgs += chooser.pick([c for c in imgs if c.id not in chosen_ids],
+                             max(0, n_img - len(got_imgs)))
+    if cfg.sample_mode == "coverage" and (cfg.cities or cfg.states):
+        required = {("city", value.casefold()) for value in cfg.cities}
+        required.update(("state", value.casefold()) for value in cfg.states)
+        covered = set()
+        for clip in got_vids + got_imgs:
+            covered.update(clip_location_keys(clip))
+        missing = required - covered
+        if missing:
+            labels = {("city", value.casefold()): "city " + value for value in cfg.cities}
+            labels.update({("state", value.casefold()): "state " + value for value in cfg.states})
+            missed = ", ".join(labels[key] for key in sorted(missing))
+            log("Warning: best-effort location coverage could not include: %s." % missed)
     main_secs = sum(cfg.photo_seconds if c.kind == "IMAGE" else min(cfg.video_seconds, c.duration)
                     for c in got_vids + got_imgs)
     if extra > 0:  # spares: more candidates of the same kinds, chosen the same way, for manual review
@@ -1459,7 +1527,7 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids, clip_captions
                 os.remove(canvas)
                 add(seg, cfg.photo_seconds)
                 rendered.append(c)
-                carry = None
+                carry = chapter_lab if cfg.chapters == "event" else None
             else:
                 src = os.path.join(work, "src_%03d.mp4" % i)
                 if not api.download_video(c.id, src, cfg.max_video_mb):
@@ -1475,7 +1543,7 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids, clip_captions
                 os.remove(src)
                 add(seg, secs)
                 rendered.append(c)
-                carry = None
+                carry = chapter_lab if cfg.chapters == "event" else None
         except JobCancelled:
             raise
         except Exception as e:
@@ -1623,7 +1691,7 @@ def validate_cfg(cfg):
                 raise UserError("%s must look like 2024-06-30." % nm)
     if cfg.date_from and cfg.date_to and cfg.date_from > cfg.date_to:
         raise UserError("DATE_FROM is later than DATE_TO.")
-    for nm, v, ok in (("SAMPLE_MODE", cfg.sample_mode, ("spread", "random", "even")),
+    for nm, v, ok in (("SAMPLE_MODE", cfg.sample_mode, ("spread", "random", "even", "coverage")),
                       ("PEOPLE_MODE", cfg.people_mode, ("together", "any")),
                       ("MEMORY_MODE", cfg.memory_mode, ("range", "on_this_day")),
                       ("ORDER", cfg.order, ("chronological", "shuffle")),
@@ -2142,7 +2210,7 @@ SETTINGS = [
     S(G_ENC, "MUSIC_FADE_OUT_SECONDS", "number", "3", "Fade the music out over the last this many seconds of the film."),
     S(G_ENC, "MUSIC_LOOP", "bool", "true", "Repeat the song if it is shorter than the film. Off = the music simply ends with the song."),
     S(G_SAMPLE, "PREVIEW_EXTRA_PERCENT", "number", "50", "Preview selection: how many more candidates than the film needs to offer for manual review. 50 = one and a half times as many, 100 = double.", flags=""),
-    S(G_SAMPLE, "SAMPLE_MODE", "select", "spread", "spread = random but evenly spread over time, random = pure random, even = no randomness.", ["spread", "random", "even"]),
+    S(G_SAMPLE, "SAMPLE_MODE", "select", "spread", "spread = random but evenly spread over time, random = pure random, even = no randomness, coverage = random with selected cities/states represented when possible.", ["spread", "random", "even", "coverage"]),
     S(G_SAMPLE, "SEED", "text", "", "A number that repeats the same selection. Each run logs its seed."),
     S(G_SAMPLE, "AVOID_REUSE", "bool", "true", "Never reuse a photo or video from an earlier film."),
     S(G_SAMPLE, "RESET_WHEN_EXHAUSTED", "bool", "true", "Forget the history when too little unused media is left."),
@@ -2399,7 +2467,7 @@ details.grp{border-top:1px solid var(--bd);padding:6px 0}details.grp>summary{cur
 <div id="locmsg" class="mut" style="grid-column:1/-1">City and state lists are based on the selected timeframe.</div></div>
 <div><label>Type</label><select id="mm"><option value="range">Timeframe</option><option value="on_this_day">On this day (past years)</option></select></div>
 <div><label>Format</label><select id="preset"><option value="landscape">Landscape, 2 min</option><option value="short">Landscape, 1 min</option><option value="reel">Phone reel, 30 s vertical</option><option value="film">Film, 3 min 1080p</option></select></div>
-<div><label>Selection</label><select id="sm"><option value="spread">Random, spread over time</option><option value="random">Fully random</option><option value="even">Evenly spaced, no randomness</option></select></div>
+<div><label>Selection</label><select id="sm"><option value="spread">Random, spread over time</option><option value="random">Fully random</option><option value="coverage">Random, cover selected city/state (best effort)</option><option value="even">Evenly spaced, no randomness</option></select></div>
 </div>
 <div class="grid range" style="margin-top:10px">
 <div><label>Year</label><input id="year" placeholder="e.g. 2024"></div>
