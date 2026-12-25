@@ -750,6 +750,25 @@ def date_windows(cfg):
     return [(after, before)]
 
 
+def location_options(cfg, api):
+    """Distinct city and state metadata available in the selected date windows."""
+    api.visibility = None if cfg.include_archived else "timeline"
+    cities, states, limited = {}, {}, False
+    for after, before in date_windows(cfg):
+        for kind in ("IMAGE", "VIDEO"):
+            assets = api.search([], kind, after, before, cfg.max_candidates)
+            limited = limited or len(assets) >= cfg.max_candidates
+            for asset in assets:
+                exif = asset.get("exifInfo") or {}
+                for values, field in ((cities, "city"), (states, "state")):
+                    value = exif.get(field)
+                    if isinstance(value, str) and value.strip():
+                        value = value.strip()
+                        values.setdefault(value.casefold(), value)
+    return {"cities": sorted(cities.values(), key=str.casefold),
+            "states": sorted(states.values(), key=str.casefold), "limited": limited}
+
+
 def search_pool(cfg, api, pids, kind, windows, need):
     """Photos or videos with at least `need` of the chosen people in them."""
     n, cap = len(pids), cfg.max_candidates
@@ -2130,8 +2149,9 @@ details.grp{border-top:1px solid var(--bd);padding:6px 0}details.grp>summary{cur
 <input id="gp" type="range" min="1" max="100" value="100" style="padding:0">
 <div class="row" style="margin-top:6px"><button id="gcount" class="sec">Show how many clips match</button><span id="gcmsg" class="mut"></span></div>
 <div id="gbars"></div></div></div>
-<div class="grid" style="grid-column:1/-1"><div><label>City (optional)</label><input id="city" placeholder="e.g. Boston"></div>
-<div><label>State or region (optional)</label><input id="state" placeholder="e.g. Massachusetts"></div></div>
+<div class="grid" style="grid-column:1/-1"><div><label>City (optional)</label><input id="city" list="city-options" placeholder="Choose or type a city"><datalist id="city-options"></datalist></div>
+<div><label>State or region (optional)</label><input id="state" list="state-options" placeholder="Choose or type a state"><datalist id="state-options"></datalist></div>
+<div id="locmsg" class="mut" style="grid-column:1/-1">Location suggestions are based on the selected timeframe.</div></div>
 <div><label>Type</label><select id="mm"><option value="range">Timeframe</option><option value="on_this_day">On this day (past years)</option></select></div>
 <div><label>Format</label><select id="preset"><option value="landscape">Landscape, 2 min</option><option value="short">Landscape, 1 min</option><option value="reel">Phone reel, 30 s vertical</option><option value="film">Film, 3 min 1080p</option></select></div>
 <div><label>Selection</label><select id="sm"><option value="spread">Random, spread over time</option><option value="random">Fully random</option><option value="even">Evenly spaced, no randomness</option></select></div>
@@ -2245,7 +2265,7 @@ el("gcount").onclick = function () {
   });
 };
 function toggle() { var otd = el("mm").value === "on_this_day"; document.querySelectorAll(".range").forEach(function (e) { e.classList.toggle("hide", otd); }); }
-el("mm").onchange = toggle;
+el("mm").onchange = function () { toggle(); scheduleLocations(); };
 function form() {
   var ps = Object.keys(chosen).map(function (k) { return chosen[k]; });
   return {PERSON_ID: ps.map(function (x) { return x.id; }).join(","), PERSON_NAME: ps.map(function (x) { return x.name; }).join(", "),
@@ -2258,6 +2278,36 @@ function form() {
     FAVORITES_ONLY: el("fav").checked ? "true" : "false", DRY_RUN: el("dry").checked ? "true" : "false"};
 }
 var timer = null, rev = null, wantPreview = false, wantMore = false;
+var locationTimer = null, locationRequest = 0;
+function fillLocationOptions(id, values) {
+  var list = el(id); list.textContent = "";
+  values.forEach(function (value) {
+    var option = document.createElement("option"); option.value = value; list.appendChild(option);
+  });
+}
+function refreshLocations() {
+  var request = ++locationRequest;
+  el("locmsg").textContent = "Loading locations for this timeframe...";
+  api("/api/locations", form()).then(function (r) {
+    if (request !== locationRequest) { return; }
+    if (r.error) {
+      fillLocationOptions("city-options", []); fillLocationOptions("state-options", []);
+      el("locmsg").textContent = "Could not load location suggestions: " + r.error; return;
+    }
+    fillLocationOptions("city-options", r.cities || []);
+    fillLocationOptions("state-options", r.states || []);
+    var summary = (r.cities || []).length + " cities and " + (r.states || []).length + " states found for this timeframe.";
+    el("locmsg").textContent = r.limited ? summary + " The list may be incomplete; raise MAX_CANDIDATES in Settings." : summary;
+  }).catch(function (e) {
+    if (request === locationRequest) { el("locmsg").textContent = "Could not load location suggestions: " + e; }
+  });
+}
+function scheduleLocations() {
+  clearTimeout(locationTimer);
+  locationRequest++;
+  locationTimer = setTimeout(refreshLocations, 500);
+}
+["year", "from", "to", "last"].forEach(function (id) { el(id).addEventListener("input", scheduleLocations); });
 function fmtTime(sec) { var m = Math.floor(sec / 60), s = Math.round(sec % 60); if (s === 60) { m += 1; s = 0; } return m + ":" + (s < 10 ? "0" : "") + s; }
 function estimateSeconds(items, on, titleSec) {
   var t = 0; items.forEach(function (it) { if (on[it.id]) { t += it.secs; } });
@@ -2564,6 +2614,7 @@ api("/api/people").then(function (p) {
   renderPeople();
   if (p.error) { el("films").textContent = p.error; }
 });
+refreshLocations();
 loadRejected(); loadSettings();
 toggle(); loadFilms(); api("/api/status").then(function (s) { if (s.running) { poll(); } });
 </script></body></html>
@@ -2906,6 +2957,17 @@ class Web(BaseHTTPRequestHandler):
             except UserError as e:
                 return self.send(400, {"error": str(e)})
             return self.send(200, {"ok": True, "saved": len(SAVED)})
+        if path == "/api/locations":
+            api = web_api(self.cfg)
+            if api is None:
+                return self.send(400, {"error": "Set the Immich address and API key in Settings first."})
+            try:
+                keys = {"MEMORY_MODE", "YEAR", "DATE_FROM", "DATE_TO", "LAST_DAYS"}
+                loc_cfg = Cfg({k: v for k, v in body.items() if k in keys})
+                validate_cfg(loc_cfg)
+                return self.send(200, location_options(loc_cfg, api))
+            except Exception as e:
+                return self.send(400, {"error": explain_error(e)})
         if path == "/api/group-count":
             api = web_api(self.cfg)
             if api is None:
