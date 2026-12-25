@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Hiero Memories: video memories of the people in your Immich library.
+"""Hiero Memories: video memories from your Immich library.
 
-Pulls photos/videos of one person (or two) from an Immich server, picks a
-quality-filtered, time-spread random sample while avoiding duplicates, and
-renders an MP4 with face-aware Ken Burns motion, chapter captions, music,
-optional upload back to Immich and notifications. Runs either as a one-shot /
-scheduled job (RUN_MODE=once) or with a small web page (RUN_MODE=web).
-All configuration comes from environment variables; the web form can override
-a safe subset per run.
+Pulls photos/videos for selected people, groups or places, picks a
+quality-filtered, time-spread sample while avoiding duplicates, and renders an
+MP4 with face-aware Ken Burns motion, chapter captions, music, optional upload
+back to Immich and notifications. Runs as a one-shot or scheduled job, or with
+a small web page. Configuration comes from environment variables; the web form
+can override a safe subset per run.
 """
 import base64
 import hmac
@@ -38,6 +37,7 @@ FONT_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 MUSIC_EXT = (".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}")
 LOGBUF = deque(maxlen=600)
+JOB_CANCEL = threading.Event()
 
 PRESETS = {
     "landscape": {},
@@ -66,6 +66,27 @@ def log(msg):
     line = datetime.now().strftime("%Y-%m-%d %H:%M:%S") + " " + str(msg)
     LOGBUF.append(line)
     print(line, flush=True)
+    job = globals().get("JOB")
+    if job and job.get("running"):
+        job["stage"] = str(msg)[:240]
+        persist = globals().get("persist_job_status")
+        if persist:
+            error = persist()
+            if error and not job.get("persist_error_logged"):
+                warning = datetime.now().strftime("%Y-%m-%d %H:%M:%S") + \
+                    " WARNING: could not persist job status: " + error
+                LOGBUF.append(warning)
+                print(warning, flush=True)
+                job["persist_error_logged"] = True
+
+
+class JobCancelled(Exception):
+    pass
+
+
+def check_cancelled():
+    if JOB_CANCEL.is_set():
+        raise JobCancelled("Job cancelled.")
 
 
 def truthy(v):
@@ -270,6 +291,7 @@ class Immich:
     def search(self, person_ids, kind, after, before, cap, exif=True, city=None, state=None):
         out, page = [], 1
         while True:
+            check_cancelled()
             body = {"type": kind, "size": 1000, "page": page}
             if person_ids:
                 body["personIds"] = person_ids
@@ -296,9 +318,9 @@ class Immich:
             items = data.get("items", [])
             out.extend(items)
             nxt = data.get("nextPage")
-            if nxt and items and len(out) >= cap:
-                log("Warning: this search matches more than MAX_CANDIDATES (%d) items, so only the first %d were used. "
-                    "Raise MAX_CANDIDATES to cover your whole library." % (cap, len(out)))
+            if cap > 0 and len(out) >= cap:
+                log("Warning: search reached MAX_CANDIDATES (%d); results may be incomplete. "
+                    "Raise the limit to include more of your library." % cap)
             if not nxt or not items or len(out) >= cap:
                 return out
             page = int(nxt)
@@ -338,6 +360,7 @@ class Immich:
 
     def download_video(self, asset_id, dest, max_mb):
         for path in ("/assets/" + asset_id + "/video/playback", "/assets/" + asset_id + "/original"):
+            check_cancelled()
             try:
                 with self.s.get(self.base + path, stream=True, timeout=(10, 300)) as r:
                     if r.status_code != 200:
@@ -348,6 +371,7 @@ class Immich:
                         return False
                     with open(dest, "wb") as f:
                         for chunk in r.iter_content(1 << 20):
+                            check_cancelled()
                             f.write(chunk)
                     return True
             except requests.RequestException as e:
@@ -562,7 +586,9 @@ def search_location_assets(cfg, api, person_ids, kind, after, before, cap, exif=
     city_values = {x.casefold() for x in cfg.cities}
     state_values = {x.casefold() for x in cfg.states}
     for city, state in location_search_plan(cfg):
+        check_cancelled()
         for asset in api.search(person_ids, kind, after, before, cap, exif=with_exif, city=city, state=state):
+            check_cancelled()
             if location_matches(asset, city_values, state_values):
                 found[asset["id"]] = asset
     return list(found.values())
@@ -830,17 +856,28 @@ def location_options(cfg, api):
     cities, states, limited = {}, {}, False
     for after, before in date_windows(cfg):
         for kind in ("IMAGE", "VIDEO"):
+            check_cancelled()
             assets = api.search([], kind, after, before, cfg.max_candidates)
             limited = limited or len(assets) >= cfg.max_candidates
             for asset in assets:
+                check_cancelled()
                 exif = asset.get("exifInfo") or {}
-                for values, field in ((cities, "city"), (states, "state")):
-                    value = exif.get(field)
-                    if isinstance(value, str) and value.strip():
-                        value = value.strip()
-                        values.setdefault(value.casefold(), value)
-    return {"cities": sorted(cities.values(), key=str.casefold),
-            "states": sorted(states.values(), key=str.casefold), "limited": limited}
+                city, state = exif.get("city"), exif.get("state")
+                if isinstance(city, str) and city.strip():
+                    city = city.strip()
+                    entry = cities.setdefault(city.casefold(), {"name": city, "states": set(), "count": 0})
+                    entry["count"] += 1
+                    if isinstance(state, str) and state.strip():
+                        entry["states"].add(state.strip())
+                if isinstance(state, str) and state.strip():
+                    state = state.strip()
+                    entry = states.setdefault(state.casefold(), {"name": state, "count": 0})
+                    entry["count"] += 1
+    city_options = [{"name": entry["name"], "states": sorted(entry["states"], key=str.casefold),
+                     "count": entry["count"]} for entry in cities.values()]
+    state_options = [{"name": entry["name"], "count": entry["count"]} for entry in states.values()]
+    return {"cities": sorted(city_options, key=lambda entry: entry["name"].casefold()),
+            "states": sorted(state_options, key=lambda entry: entry["name"].casefold()), "limited": limited}
 
 
 def search_pool(cfg, api, pids, kind, windows, need):
@@ -858,6 +895,7 @@ def search_pool(cfg, api, pids, kind, windows, need):
     found, seen = {}, set()
     hits = Counter()  # how many people's searches returned each asset
     for k, pid in enumerate(pids, 1):
+        check_cancelled()
         log("  searching Immich for %s, person %d of %d" % ("photos" if kind == "IMAGE" else "videos", k, n))
         for after, before in windows:
             for a in search_location_assets(cfg, api, [pid], kind, after, before, cap):
@@ -878,6 +916,7 @@ def group_counts(cfg, api, pids):
     """counts[k-1] = number of photos and videos with at least k of the chosen people in them."""
     windows, hits, seen = date_windows(cfg), Counter(), set()
     for pid in pids:
+        check_cancelled()
         for kind in ("IMAGE", "VIDEO"):
             for after, before in windows:
                 for a in search_location_assets(cfg, api, [pid], kind, after, before, cfg.max_candidates,
@@ -1040,10 +1079,24 @@ def plan_chapters(cfg, chosen):
 
 # ---------------------------------------------------------------- render
 def ff(cfg, args):
+    check_cancelled()
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-threads", str(cfg.threads)] + args
-    p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    while True:
+        try:
+            _, stderr = p.communicate(timeout=0.5)
+            break
+        except subprocess.TimeoutExpired:
+            if JOB_CANCEL.is_set():
+                p.terminate()
+                try:
+                    p.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.communicate()
+                raise JobCancelled("Job cancelled.")
     if p.returncode != 0:
-        raise RuntimeError("ffmpeg failed: " + p.stderr[-800:])
+        raise RuntimeError("ffmpeg failed: " + stderr[-800:])
 
 
 def enc_args(cfg):
@@ -1340,6 +1393,7 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids):
         add(ts, cfg.title_seconds)
 
     for i, c in enumerate(chosen):
+        check_cancelled()
         seg = os.path.join(work, "seg_%03d.mp4" % i)
         cap, lab = None, captions.get(i) or carry
         ov = []
@@ -1368,6 +1422,8 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids):
                         if not full_noted:
                             log("Using full-size photos (PHOTO_QUALITY=%s)" % cfg.photo_quality)
                             full_noted = True
+                    except JobCancelled:
+                        raise
                     except Exception as e:
                         want_full = False
                         log("Full-size photos are not available (%s). Using Immich previews instead." % e)
@@ -1396,6 +1452,8 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids):
                 add(seg, secs)
                 rendered.append(c)
                 carry = None
+        except JobCancelled:
+            raise
         except Exception as e:
             log("  [%d/%d] %s %s failed: %s" % (i + 1, len(chosen), c.kind.lower(), c.id[:8], e))
             carry = lab
@@ -1429,14 +1487,22 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids):
         log("Music is turned off for this film" if (cfg.music_file or "").lower() == "none"
             else "No music found (upload some on the web page, or put .mp3/.m4a files in %s)" % cfg.music_dir)
         args += ["-map", "0:v", "-c:v", "copy"]
-    final = ["-movflags", "+faststart", out]
+    partial = out + ".part"
+    final = ["-movflags", "+faststart", "-f", "mp4", partial]
     try:
-        ff(cfg, args + final)
-    except RuntimeError:
-        if not music:
-            raise
-        log("The music file %s could not be used. Rendering this film without music." % os.path.basename(music))
-        ff(cfg, ["-f", "concat", "-safe", "0", "-i", listing, "-map", "0:v", "-c:v", "copy"] + final)
+        try:
+            ff(cfg, args + final)
+        except RuntimeError:
+            if not music:
+                raise
+            log("The music file %s could not be used. Rendering this film without music." % os.path.basename(music))
+            ff(cfg, ["-f", "concat", "-safe", "0", "-i", listing, "-map", "0:v", "-c:v", "copy"] + final)
+        check_cancelled()
+        os.replace(partial, out)
+    except Exception:
+        if os.path.exists(partial):
+            os.remove(partial)
+        raise
     return out, total, rendered
 
 
@@ -1721,6 +1787,7 @@ def clips_from_session(cfg, api, session, ids, work):
 
 
 def run_once(cfg, api, picked=None):
+    check_cancelled()
     validate_cfg(cfg)
     api.visibility = None if cfg.include_archived else "timeline"
     pids, names = resolve_people(cfg, api)
@@ -1744,6 +1811,7 @@ def run_once(cfg, api, picked=None):
     try:
         if picked:
             session, ids = picked
+            check_cancelled()
             chosen = clips_from_session(cfg, api, session, ids, work)
             secs = sum(clip_seconds(cfg, c) for c in chosen)
             log("Using your selection: %d of the %d previewed clips." % (len(chosen), len(session["items"])))
@@ -1812,15 +1880,62 @@ def run_once(cfg, api, picked=None):
         shutil.rmtree(work, ignore_errors=True)
 
 
-JOB = {"lock": threading.Lock(), "running": False, "result": None, "started": None}
+JOB = {"lock": threading.Lock(), "state_lock": threading.Lock(), "running": False, "result": None,
+       "started": None, "stage": "Ready", "status": "idle", "status_path": None,
+       "last_persist": 0.0, "persist_error_logged": False}
+
+
+def persist_job_status(force=False):
+    path = JOB.get("status_path")
+    if not path:
+        return ""
+    now = time.monotonic()
+    if not force and (not JOB["running"] or now - JOB["last_persist"] < 2):
+        return ""
+    payload = {"running": JOB["running"], "status": JOB["status"], "stage": JOB["stage"],
+               "started": JOB["started"], "result": JOB["result"], "updated": datetime.now(timezone.utc).isoformat()}
+    try:
+        with JOB["state_lock"]:
+            save_json(path, payload)
+            os.chmod(path, 0o600)
+            JOB["last_persist"] = now
+    except OSError as e:
+        return str(e)
+    return ""
+
+
+def initialize_job_status(cfg):
+    JOB["status_path"] = os.path.join(cfg.data_dir, "job-status.json")
+    previous = load_json(JOB["status_path"], {})
+    if previous.get("running"):
+        JOB["status"] = "interrupted"
+        JOB["stage"] = "Interrupted while: " + str(previous.get("stage") or "working")
+        JOB["result"] = {"ok": False, "interrupted": True,
+                         "error": "The previous job was interrupted by a container restart."}
+        log(JOB["result"]["error"])
+    elif previous:
+        JOB["status"] = previous.get("status", "idle")
+        JOB["stage"] = previous.get("stage", "Ready")
+        JOB["result"] = previous.get("result")
+        JOB["started"] = previous.get("started")
+    error = persist_job_status(force=True)
+    if error:
+        log("WARNING: could not persist job status: " + error)
 
 
 def run_job(overrides=None, strict=False, mode="film", picked=None):
     """Run one generation. Only one at a time. Returns the result dict (never raises unless strict)."""
     if not JOB["lock"].acquire(blocking=False):
         raise RuntimeError("busy")
-    JOB.update(running=True, result=None, started=time.time())
+    JOB_CANCEL.clear()
+    JOB.update(running=True, result=None, started=time.time(), stage="Starting",
+               status="running", persist_error_logged=False)
+    error = persist_job_status(force=True)
+    if error:
+        JOB["persist_error_logged"] = True
+        log("WARNING: could not persist job status: " + error)
     cfg = None
+    res = None
     try:
         try:
             cfg = Cfg(overrides)
@@ -1836,19 +1951,32 @@ def run_job(overrides=None, strict=False, mode="film", picked=None):
         else:
             res = run_once(cfg, client, picked)
     except Exception as e:
-        msg = explain_error(e)
-        log("%s failed: %s" % ("Run" if mode == "film" else "Preview", msg))
-        res = {"ok": False, "error": msg}
-        if cfg and mode == "film":
-            notify(cfg, "failure", "Memory generation failed", msg, res)
+        if isinstance(e, JobCancelled):
+            msg = str(e)
+            log("Job cancelled.")
+            res = {"ok": False, "cancelled": True, "error": msg}
+        else:
+            msg = explain_error(e)
+            log("%s failed: %s" % ("Run" if mode == "film" else "Preview", msg))
+            res = {"ok": False, "error": msg}
+            if cfg and mode == "film":
+                notify(cfg, "failure", "Memory generation failed", msg, res)
         if strict:
-            JOB["result"] = res
-            JOB["running"] = False
-            JOB["lock"].release()
             raise
-    JOB["result"] = res
-    JOB["running"] = False
-    JOB["lock"].release()
+    finally:
+        JOB["result"] = res or {"ok": False, "error": "Job ended without a result."}
+        JOB["running"] = False
+        JOB["status"] = ("cancelled" if JOB["result"].get("cancelled") else
+                         "succeeded" if JOB["result"].get("ok") else "failed")
+        JOB["stage"] = "Cancelled" if JOB["result"].get("cancelled") else "Finished"
+        JOB_CANCEL.clear()
+        error = persist_job_status(force=True)
+        if error and not JOB.get("persist_error_logged"):
+            warning = datetime.now().strftime("%Y-%m-%d %H:%M:%S") + \
+                " WARNING: could not persist job status: " + error
+            LOGBUF.append(warning)
+            print(warning, flush=True)
+        JOB["lock"].release()
     return res
 
 
@@ -1903,7 +2031,7 @@ def scheduler_loop(first_immediately):
 # ------------------------------------------------- settings editable on the web page
 SAVED = {}  # values saved from the web page; they beat the environment and live in settings.json
 ENV_ONLY = {"RUN_MODE", "WEB_PORT", "WEB_PASSWORD", "TZ", "DATA_DIR", "OUTPUT_DIR", "MUSIC_DIR",
-            "LIST_PEOPLE", "RESET_SAVED_SETTINGS"}
+            "LIST_PEOPLE", "OUTPUT_UID", "OUTPUT_GID", "RESET_SAVED_SETTINGS"}
 G_CONN, G_PEOPLE, G_TIME = "Connection", "People", "Timeframe"
 G_FORMAT, G_ENC, G_SAMPLE = "Format and length", "Video encoding, zoom and music", "Random sample and duplicates"
 G_QUAL, G_EXCL, G_NOTE = "Quality", "Exclusions", "Notifications"
@@ -2014,8 +2142,8 @@ SETTINGS = [
     S(G_DELIV, "RUN_AT", "text", "", "Make a film every day at this time, e.g. 07:30. Takes effect within a minute."),
     S(G_DELIV, "INTERVAL_HOURS", "number", "0", "Or make a film every N hours, e.g. 168 for weekly. 0 = off."),
     S(G_DELIV, "DRY_RUN", "bool", "false", "Only show what would be picked, render nothing."),
-    S(G_DELIV, "OUTPUT_UID", "text", "", "Give finished files to this user ID (numbers only)."),
-    S(G_DELIV, "OUTPUT_GID", "text", "", "Group ID for finished files."),
+    S(G_DELIV, "OUTPUT_UID", "text", "", "Legacy runtime user ID override (numbers only).", flags="env"),
+    S(G_DELIV, "OUTPUT_GID", "text", "", "Legacy runtime group ID override (numbers only).", flags="env"),
     S(G_PERF, "FFMPEG_THREADS", "number", "2", "CPU threads for video encoding."),
     S(G_PERF, "MAX_UPLOAD_MB", "number", "100", "Largest music file this page accepts."),
     S(G_CONT, "RUN_MODE", "select", "web", "web = this page (the compose file default). once = make one film and exit (the default for plain docker run).", ["web", "once"], "env"),
@@ -2189,6 +2317,7 @@ label{display:block;font-size:12px;color:var(--mut);margin-bottom:3px}
 select,input{width:100%;padding:8px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit}
 button{padding:9px 16px;border:0;border-radius:8px;background:var(--acc);color:#fff;font:inherit;cursor:pointer}
 button.sec{background:transparent;color:var(--fg);border:1px solid var(--bd)}button:disabled{opacity:.5}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px}
 pre{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:10px;max-height:260px;overflow:auto;font-size:12px;white-space:pre-wrap;margin:10px 0 0}
 video{width:100%;border-radius:8px;background:#000;margin-top:8px}.mut{color:var(--mut);font-size:13px}
@@ -2216,6 +2345,10 @@ details.grp{border-top:1px solid var(--bd);padding:6px 0}details.grp>summary{cur
 </style></head><body><main>
 <h1>Hiero Memories</h1>
 <div class="card"><h2>Make a film</h2>
+<div class="row" aria-label="Quick start timeframes"><span class="mut">Quick start:</span>
+<button id="quick-year" class="sec" type="button">Previous year</button>
+<button id="quick-30" class="sec" type="button">Past 30 days</button>
+<button id="quick-day" class="sec" type="button">On this day</button></div>
 <div class="grid">
 <div style="grid-column:1/-1"><label>People: pick one or several, or leave blank for a location memory</label>
 <input id="pq" placeholder="Search people...">
@@ -2255,7 +2388,8 @@ details.grp{border-top:1px solid var(--bd);padding:6px 0}details.grp>summary{cur
 <div class="row"><label style="margin:0">Choose clips yourself: offer <select id="xp" style="width:auto;display:inline-block"><option value="25">25% more</option><option value="50">50% more</option><option value="100">100% more (double)</option><option value="150">150% more</option><option value="200">200% more (triple)</option><option value="300">300% more</option></select> candidates than the film needs</label><button id="prev" class="sec">Preview selection</button></div>
 <div class="row"><label style="margin:0"><input type="checkbox" id="fav" style="width:auto"> favorites only</label>
 <label style="margin:0"><input type="checkbox" id="dry" style="width:auto"> log the selection only, render nothing</label>
-<span style="flex:1"></span><button id="go">Generate</button></div>
+<span style="flex:1"></span><span id="jobstage" class="mut" role="status" aria-live="polite"></span>
+<button id="cancel" class="sec" disabled>Cancel job</button><button id="go">Generate</button></div>
 <pre id="log" class="hide"></pre></div>
 <div class="card hide" id="revcard"><h2>Review selection</h2>
 <div id="revsum" class="mut"></div>
@@ -2282,6 +2416,22 @@ function api(path, body) {
   var opt = body ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {};
   return fetch(path, opt).then(function (r) { return r.json().then(function (j) { j._status = r.status; return j; }); });
 }
+function quickTimeframe(mode) {
+  if (mode === "year") {
+    el("mm").value = "range"; el("year").value = new Date().getFullYear() - 1;
+    el("from").value = ""; el("to").value = ""; el("last").value = "";
+  } else if (mode === "30") {
+    el("mm").value = "range"; el("year").value = "";
+    el("from").value = ""; el("to").value = ""; el("last").value = "30";
+  } else {
+    el("mm").value = "on_this_day"; el("year").value = "";
+    el("from").value = ""; el("to").value = ""; el("last").value = "";
+  }
+  toggle(); scheduleLocations();
+}
+el("quick-year").onclick = function () { quickTimeframe("year"); };
+el("quick-30").onclick = function () { quickTimeframe("30"); };
+el("quick-day").onclick = function () { quickTimeframe("day"); };
 var allPeople = [], chosen = {}, maxPeople = 12;
 function fillPeople(people) {
   var seen = {}; allPeople = [];
@@ -2334,10 +2484,16 @@ el("gcount").onclick = function () {
     el("gcmsg").textContent = "Photos and videos in the timeframe, by how many of the " + r.n + " people appear (before quality filters). Click a bar to use it.";
     r.counts.forEach(function (c, i) {
       var k = i + 1, row = document.createElement("div"); row.className = "gbar";
+      row.setAttribute("role", "button"); row.tabIndex = 0;
+      row.setAttribute("aria-label", "Use threshold: at least " + k + " of " + r.n + ", " + c + " matching clips");
       var lab = document.createElement("span"); lab.textContent = "at least " + k + (k === r.n ? " (all)" : " of " + r.n);
       var tr = document.createElement("div"), fl = document.createElement("div"); tr.className = "gtrack"; fl.className = "gfill"; fl.style.width = Math.max(1, Math.round(c / max * 100)) + "%"; tr.appendChild(fl);
       var num = document.createElement("span"); num.textContent = c;
-      row.onclick = function () { el("gp").value = Math.floor(k / r.n * 100); updateGroup(); markBars(); };
+      function chooseThreshold() { el("gp").value = Math.floor(k / r.n * 100); updateGroup(); markBars(); }
+      row.onclick = chooseThreshold;
+      row.onkeydown = function (event) {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); chooseThreshold(); }
+      };
       row.appendChild(lab); row.appendChild(tr); row.appendChild(num); box.appendChild(row);
     });
     markBars();
@@ -2369,6 +2525,14 @@ function selectedLocationValues(id) {
   return selected;
 }
 function locationDefaults(value) { return Array.isArray(value) ? value : (value ? [value] : []); }
+function locationName(entry) { return typeof entry === "string" ? entry : entry.name; }
+function locationLabel(entry, isCity) {
+  if (typeof entry === "string") { return entry; }
+  var details = [];
+  if (isCity && entry.states && entry.states.length) { details.push(entry.states.join(", ")); }
+  if (entry.count != null) { details.push(entry.count + " assets"); }
+  return entry.name + (details.length ? " — " + details.join(" · ") : "");
+}
 function fillLocationOptions(id, values) {
   var list = el(id), isCity = id === "city-list";
   var touched = isCity ? cityTouched : stateTouched;
@@ -2376,18 +2540,20 @@ function fillLocationOptions(id, values) {
   function matching(wanted) {
     var wantedSet = {};
     wanted.forEach(function (value) { wantedSet[value.toLowerCase()] = true; });
-    return values.filter(function (value) { return wantedSet[value.toLowerCase()]; });
+    return values.filter(function (entry) { return wantedSet[locationName(entry).toLowerCase()]; });
   }
   selected = matching(selected);
   if (!selected.length && !touched) { selected = matching(defaults); }
   list.textContent = "";
   if (!values.length) { list.textContent = isCity ? "No cities found for this timeframe." : "No states found for this timeframe."; return; }
-  values.forEach(function (value) {
+  values.forEach(function (entry) {
+    var value = locationName(entry), description = locationLabel(entry, isCity);
     var label = document.createElement("label"), cb = document.createElement("input");
     cb.type = "checkbox"; cb.value = value;
     cb.checked = selected.some(function (item) { return item.toLowerCase() === value.toLowerCase(); });
+    cb.setAttribute("aria-label", description);
     cb.onchange = function () { if (isCity) { cityTouched = true; } else { stateTouched = true; } };
-    label.appendChild(cb); label.appendChild(document.createTextNode(value)); list.appendChild(label);
+    label.appendChild(cb); label.appendChild(document.createTextNode(description)); list.appendChild(label);
   });
 }
 function refreshLocations() {
@@ -2451,8 +2617,11 @@ function updateReview() {
 function makeTile(it, npeople) {
   var d = document.createElement("div"); d.className = "tile"; d.dataset.id = it.id;
   var im = document.createElement("img"); im.loading = "lazy"; im.src = "/thumb/" + it.id + "?s=thumb";
+  im.alt = (it.kind === "VIDEO" ? "Video" : "Photo") + " from " + it.taken.slice(0, 10);
   im.onclick = function () { rev.on[it.id] = !rev.on[it.id]; updateReview(); };
   var cb = document.createElement("input"); cb.type = "checkbox";
+  cb.setAttribute("aria-label", "Include " + (it.kind === "VIDEO" ? "video" : "photo") +
+    " from " + it.taken.slice(0, 10));
   cb.onchange = function () { rev.on[it.id] = cb.checked; updateReview(); };
   d.appendChild(im); d.appendChild(cb);
   if (it.spare) { var sp = document.createElement("span"); sp.className = "tag sp"; sp.textContent = "spare"; d.appendChild(sp); }
@@ -2462,7 +2631,7 @@ function makeTile(it, npeople) {
   var acts = document.createElement("div"); acts.className = "acts";
   var vw = document.createElement("a"); vw.textContent = it.kind === "VIDEO" ? "Play" : "View"; vw.target = "_blank";
   vw.href = (it.kind === "VIDEO" ? "/video/" : "/thumb/") + it.id;
-  var nv = document.createElement("span"); nv.textContent = "Never use";
+  var nv = document.createElement("button"); nv.className = "sec"; nv.type = "button"; nv.textContent = "Never use";
   nv.onclick = function () { api("/api/reject", {ids: [it.id]}).then(function () { rev.on[it.id] = false; nv.textContent = "Excluded"; updateReview(); loadRejected(); }); };
   acts.appendChild(vw); acts.appendChild(nv); d.appendChild(meta); d.appendChild(acts);
   return d;
@@ -2492,6 +2661,10 @@ function mergePreview(token) {
 function poll() {
   api("/api/status").then(function (s) {
     var box = el("log"); box.classList.remove("hide"); box.textContent = s.log.join("\n"); box.scrollTop = box.scrollHeight;
+    el("jobstage").textContent = s.running ? (s.cancel_requested ? "Cancelling…" : s.stage || "Working…") :
+      (s.status === "interrupted" ? s.stage : s.status === "cancelled" ? "Cancelled." :
+      (s.result && s.result.error ? s.result.error : s.status === "succeeded" ? "Finished." : ""));
+    el("cancel").disabled = !s.running || s.cancel_requested;
     el("go").disabled = s.running; el("go").textContent = s.running ? "Working..." : "Generate"; el("prev").disabled = s.running;
     el("revmore").disabled = s.running;
     if (rev) { el("revgo").disabled = s.running || !checkedIds().length; }
@@ -2504,6 +2677,12 @@ function poll() {
     if (wantPreview) { wantPreview = false; if (s.result && s.result.preview) { showPreview(s.result.preview); } }
   });
 }
+el("cancel").onclick = function () {
+  api("/api/cancel", {}).then(function (r) {
+    if (r.error) { el("jobstage").textContent = r.error; }
+    else { el("jobstage").textContent = "Cancellation requested…"; }
+  });
+};
 function hasMemoryTarget() {
   return Object.keys(chosen).length || selectedLocationValues("city-list").length || selectedLocationValues("state-list").length;
 }
@@ -2880,7 +3059,9 @@ class Web(BaseHTTPRequestHandler):
             except Exception as e:
                 return self.send(200, {"people": [], "error": "Could not reach Immich: %s" % e})
         if path == "/api/status":
-            return self.send(200, {"running": JOB["running"], "result": JOB["result"], "log": list(LOGBUF)[-150:]})
+            return self.send(200, {"running": JOB["running"], "status": JOB["status"], "stage": JOB["stage"],
+                                   "cancel_requested": JOB_CANCEL.is_set(), "result": JOB["result"],
+                                   "started": JOB["started"], "log": list(LOGBUF)[-150:]})
         if path == "/api/films":
             return self.send(200, list_films(cfg))
         if path.startswith("/api/film/"):
@@ -2990,12 +3171,26 @@ class Web(BaseHTTPRequestHandler):
     def same_site(self):
         origin = self.headers.get("Origin")
         if not origin:
-            return True
-        host = (self.headers.get("Host") or "").split(":")[0].lower()
-        allowed = {host}
+            return not bool(self.cfg.web_password)
+
+        def origin_key(value):
+            try:
+                parsed = urlparse(value)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username:
+                    return None
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                return parsed.scheme.lower(), parsed.hostname.casefold(), port
+            except ValueError:
+                return None
+
+        expected = set()
+        host = self.headers.get("Host")
+        if host:
+            expected.add(origin_key("http://" + host))
         if self.cfg.public_url:
-            allowed.add((urlparse(self.cfg.public_url).hostname or "").lower())
-        return (urlparse(origin).hostname or "").lower() in allowed
+            expected.add(origin_key(self.cfg.public_url))
+        expected.discard(None)
+        return self.headers.get("Sec-Fetch-Site") != "cross-site" and origin_key(origin) in expected
 
     def do_POST(self):
         if not self.fresh_cfg() or not self.authed():
@@ -3019,6 +3214,12 @@ class Web(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             return self.send(400, {"error": "expected a JSON object"})
         path = urlparse(self.path).path
+        if path == "/api/cancel":
+            if not JOB["running"]:
+                return self.send(409, {"error": "no job is running"})
+            JOB_CANCEL.set()
+            log("Cancellation requested.")
+            return self.send(200, {"ok": True})
         if path == "/api/preview/more":
             if JOB["running"]:
                 return self.send(409, {"error": "a job is already running"})
@@ -3180,6 +3381,7 @@ def main():
     except UserError as e:
         log("ERROR: %s" % e)
         sys.exit(2)
+    initialize_job_status(cfg)
     for sig in (signal.SIGTERM, signal.SIGINT):  # as PID 1 the default would ignore SIGTERM
         signal.signal(sig, lambda *_: sys.exit(0))
     api = Immich(cfg.url, cfg.key)

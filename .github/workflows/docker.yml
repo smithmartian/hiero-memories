@@ -40,6 +40,9 @@ jobs:
           cache-from: type=gha,scope=smoke
           cache-to: type=gha,scope=smoke,mode=max
 
+      - name: Unit tests
+        run: docker run --rm -e PYTHONPATH=/app --entrypoint python smoke:test -m unittest discover -s /app/tests -v
+
       - name: Smoke test
         run: |
           docker run -d --name smoke -p 8099:8099 \
@@ -48,6 +51,7 @@ jobs:
             smoke:test
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8099/health; then
+              test "$(docker exec smoke python -c 'import os; print(os.stat("/proc/1").st_uid)')" = "10001"
               echo
               exit 0
             fi

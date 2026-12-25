@@ -22,10 +22,17 @@ services:
       timeout: 10s
       retries: 3
       start_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "${WEB_PORT:-8099}:${WEB_PORT:-8099}"
     environment:
       TZ: "${TZ:-America/New_York}"
+      PUID: "${PUID:-10001}"
+      PGID: "${PGID:-10001}"
       RUN_MODE: "${RUN_MODE:-web}"                   # web = web page (+ optional schedule) | once = run and exit
       WEB_PASSWORD: "${WEB_PASSWORD:-}"
       RESET_SAVED_SETTINGS: "${RESET_SAVED_SETTINGS:-false}"  # true for one start = forget settings saved on the web page
