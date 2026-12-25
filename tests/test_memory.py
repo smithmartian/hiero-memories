@@ -149,7 +149,7 @@ class ClipCaptionTests(unittest.TestCase):
         with self.assertRaises(memory.UserError):
             memory.validate_clip_captions({"a001": "x" * 101}, ["a001"])
 
-    def test_event_caption_repeats_on_each_photo_and_video(self):
+    def test_event_caption_uses_each_clip_location_and_custom_overrides(self):
         class Api:
             def download_video(self, asset_id, path, max_mb):
                 with open(path, "wb") as output:
@@ -168,15 +168,21 @@ class ClipCaptionTests(unittest.TestCase):
             cfg = SimpleNamespace(photo_quality="preview", width=1280, name_labels="off", title_seconds=0,
                                  memory_mode="range", cities=[], states=[], output_dir=directory,
                                  chapter_seconds=2.5, photo_seconds=3.5, video_seconds=5, max_video_mb=300,
-                                 music_file="none", face_aware=False, chapters="event")
+                                 music_file="none", face_aware=False, chapters="auto",
+                                 order="chronological", chapter_gap_days=3, max_chapters=8,
+                                 hemisphere="north")
             clips = [
                 SimpleNamespace(id="a001", kind="IMAGE", t=datetime(2024, 1, 1), preview_path="preview",
-                                box=None, place=None),
-                SimpleNamespace(id="v001", kind="VIDEO", t=datetime(2024, 2, 1), duration=5, place=None),
-                SimpleNamespace(id="a002", kind="IMAGE", t=datetime(2024, 3, 1), preview_path="preview",
-                                box=None, place=None),
-                SimpleNamespace(id="v002", kind="VIDEO", t=datetime(2024, 4, 1), duration=5, place=None),
+                                box=None, place="Boston, MA"),
+                SimpleNamespace(id="v001", kind="VIDEO", t=datetime(2024, 1, 2), duration=5,
+                                place="Portland, ME"),
+                SimpleNamespace(id="a002", kind="IMAGE", t=datetime(2024, 1, 10), preview_path="preview",
+                                box=None, place="Salem, NH"),
+                SimpleNamespace(id="v002", kind="VIDEO", t=datetime(2024, 1, 11), duration=5,
+                                place="Concord, NH"),
             ]
+            captions, chapter_level = memory.plan_chapters(cfg, clips)
+            self.assertEqual(chapter_level, "event")
             shown = []
             with patch.object(memory, "make_caption", side_effect=lambda cfg, text, path: shown.append(text)), \
                     patch.object(memory, "make_canvas", side_effect=make_canvas), \
@@ -185,10 +191,10 @@ class ClipCaptionTests(unittest.TestCase):
                     patch.object(memory, "pick_music", return_value=None), \
                     patch.object(memory, "ff", side_effect=write_movie):
                 memory.render_all(cfg, Api(), clips, [], memory.random.Random(1), directory,
-                                  {0: "Boston - January 2024"}, [],
-                                  {"a001": "Custom photo", "v001": "Custom video"})
+                                  captions, [], {"a001": "Custom photo", "v001": "Custom video"},
+                                  chapter_level)
             self.assertEqual(shown, ["Custom photo", "Custom video",
-                                     "Boston - January 2024", "Boston - January 2024"])
+                                     "Salem, NH - Jan 2024", "Concord, NH - Jan 2024"])
 
 
 class RequestOriginTests(unittest.TestCase):

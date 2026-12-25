@@ -1148,10 +1148,12 @@ def chapter_label(cfg, level, clips):
 
 
 def plan_chapters(cfg, chosen):
-    """Return {index of first clip: caption}. 'auto' picks the finest level that stays readable."""
+    """Return chapter captions and the chosen level. Event labels are rendered per clip."""
     mode = cfg.chapters
-    if mode in ("none", "") or not chosen or cfg.order != "chronological":
-        return {}
+    if mode in ("none", "") or not chosen:
+        return {}, None
+    if cfg.order != "chronological":
+        return ({}, "event") if mode == "event" else ({}, None)
     if cfg.memory_mode == "on_this_day" and mode == "auto":
         mode = "year"
     levels = ["event", "month", "season", "year"] if mode == "auto" else [mode]
@@ -1161,10 +1163,10 @@ def plan_chapters(cfg, chosen):
         groups = chapter_groups(cfg, chosen, lv)
         if mode == "auto" and not (2 <= len(groups) <= cfg.max_chapters and len(groups) <= len(chosen) // 2):
             continue
-        if len(groups) < 2 and mode != "year":
+        if len(groups) < 2 and mode not in ("year", "event"):
             continue
-        return {g[0]: chapter_label(cfg, lv, [chosen[i] for i in g]) for g in groups}
-    return {}
+        return {g[0]: chapter_label(cfg, lv, [chosen[i] for i in g]) for g in groups}, lv
+    return {}, None
 
 
 # ---------------------------------------------------------------- render
@@ -1456,7 +1458,7 @@ def clip_names(cfg, c, pids, names):
     return ", ".join(got) if len(got) <= 3 else "%s +%d" % (", ".join(got[:3]), len(got) - 3)
 
 
-def render_all(cfg, api, chosen, names, rng, work, captions, pids, clip_captions=None):
+def render_all(cfg, api, chosen, names, rng, work, captions, pids, clip_captions=None, chapter_level=None):
     segs, total, rendered, carry = [], 0.0, [], None
     clip_captions = clip_captions or {}
     want_full = cfg.photo_quality == "fullsize" or (cfg.photo_quality == "auto" and cfg.width >= 1600)
@@ -1486,7 +1488,8 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids, clip_captions
     for i, c in enumerate(chosen):
         check_cancelled()
         seg = os.path.join(work, "seg_%03d.mp4" % i)
-        chapter_lab = captions.get(i) or carry
+        chapter_lab = (chapter_label(cfg, "event", [c]) if chapter_level == "event"
+                       else captions.get(i) or carry)
         cap, lab = None, clip_captions.get(c.id) or chapter_lab
         ov = []
         if lab:
@@ -1527,7 +1530,7 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids, clip_captions
                 os.remove(canvas)
                 add(seg, cfg.photo_seconds)
                 rendered.append(c)
-                carry = chapter_lab if cfg.chapters == "event" else None
+                carry = None
             else:
                 src = os.path.join(work, "src_%03d.mp4" % i)
                 if not api.download_video(c.id, src, cfg.max_video_mb):
@@ -1543,7 +1546,7 @@ def render_all(cfg, api, chosen, names, rng, work, captions, pids, clip_captions
                 os.remove(src)
                 add(seg, secs)
                 rendered.append(c)
-                carry = chapter_lab if cfg.chapters == "event" else None
+                carry = None
         except JobCancelled:
             raise
         except Exception as e:
@@ -1922,23 +1925,25 @@ def run_once(cfg, api, picked=None):
         if cfg.chapters == "none":
             clip_captions = {}
         n_v = sum(1 for c in chosen if c.kind == "VIDEO")
-        captions = plan_chapters(cfg, chosen)
+        captions, chapter_level = plan_chapters(cfg, chosen)
         log("Selected %d clips (%d photos, %d videos), about %.0fs of footage%s"
             % (len(chosen), len(chosen) - n_v, n_v, secs, ", %d chapters" % len(captions) if captions else ""))
         if cfg.dry_run:
             for i, c in enumerate(chosen):
                 match = "people=%d/%d" % (c.hits, len(pids)) if pids else \
                     "location=%s" % (c.place or location_title(cfg))
+                chapter_caption = clip_captions.get(c.id) or (
+                    chapter_label(cfg, "event", [c]) if chapter_level == "event" else captions.get(i))
                 log("  %s  %-5s  %s  %s sharp=%s face=%s%s%s" % (
                     c.t.strftime("%Y-%m-%d %H:%M"), c.kind, c.id, match,
                     "-" if c.sharp is None else "%.0f" % c.sharp,
                     "-" if c.face_frac is None else "%.2f" % c.face_frac,
                     "  fav" if c.fav else "",
-                    "  [chapter: %s]" % (clip_captions.get(c.id) or captions[i])
-                    if clip_captions.get(c.id) or i in captions else ""))
+                    "  [chapter: %s]" % chapter_caption if chapter_caption else ""))
             log("DRY_RUN: nothing rendered, history not updated.")
             return {"ok": True, "dry_run": True, "clips": len(chosen)}
-        out, total, chosen = render_all(cfg, api, chosen, names, rng, work, captions, pids, clip_captions)
+        out, total, chosen = render_all(
+            cfg, api, chosen, names, rng, work, captions, pids, clip_captions, chapter_level)
         log("Done: %s (%.0fs, %.1f MB)" % (out, total, os.path.getsize(out) / 1048576))
 
         manifest = {"people": names, "person_ids": pids, "city": cfg.cities, "state": cfg.states,
@@ -1947,7 +1952,8 @@ def run_once(cfg, api, picked=None):
                     "chapters": list(captions.values()),
                     "assets": [{"id": c.id, "type": c.kind, "taken": c.t.isoformat(), "place": c.place,
                                 "favorite": c.fav, "members": c.hits, "label": getattr(c, "label", None),
-                                "chapter_caption": clip_captions.get(c.id),
+                                "chapter_caption": clip_captions.get(c.id) or
+                                (chapter_label(cfg, "event", [c]) if chapter_level == "event" else None),
                                 "sharpness": None if c.sharp is None else round(c.sharp, 1)}
                                for c in chosen]}
         save_json(out[:-4] + ".json", manifest)
